@@ -536,3 +536,32 @@ PY
     run_sandbox_idle 120 echo still-alive
     [[ "$output" == *still-alive* ]]
 }
+
+@test "repeated SIGINT never abandons the job and no signal escalates" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # bash traps INT and ignores it; the child sleep inherits the ignore.
+    # Terminal semantics: each ^C is one forwarded SIGINT, the client
+    # waits for the job's REAL status, and nothing auto-escalates.
+    env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        simple-sandbox bash -c 'trap "" INT; sleep 300' \
+        </dev/null >/dev/null 2>/dev/null &
+    local client rc
+    client=$!
+    sleep 1
+    kill -INT "$client"
+    sleep 1
+    kill -INT "$client"
+    sleep 1
+    # neither the client nor the job died from ignored INTs
+    kill -0 "$client" 2>/dev/null
+    run_sandbox_idle 120 sh -c 'pgrep -f "^sleep 300$" >/dev/null'
+    [ "$status" -eq 0 ]
+    # TERM is not trapped: it goes through, the client reports the status
+    kill -TERM "$client"
+    if wait "$client" 2>/dev/null; then rc=0; else rc=$?; fi
+    [ "$rc" -eq 143 ]
+    run_sandbox_idle 120 sh -c '! pgrep -f "^sleep 300$" >/dev/null'
+    [ "$status" -eq 0 ]
+}

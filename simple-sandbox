@@ -540,22 +540,26 @@ def wait_for_line(sock, lines, want):
 
 
 def install_cancel_signals(ctrl, on_exit=None):
-    """Terminal-style death of the client cancels its job (restores the
-    1.0.x Ctrl-C contract): INT/TERM/HUP are forwarded to the job's process
-    group through the supervisor before the client exits. A crash or
-    SIGKILL intentionally keeps the job running (daemon detach semantics).
+    """The client behaves like the job's controlling terminal: any terminal
+    style signal it receives (INT/TERM/HUP) is forwarded verbatim to the
+    job's process group, and the client keeps waiting for the job's real
+    exit status instead of abandoning it early. No escalation to SIGKILL:
+    terminals do not invent one. If the client itself survives the wait or
+    is SIGKILLed, the standard detach semantics apply.
+
     Note: signal.signal overrides an inherited SIG_IGN, which backgrounded
     invocations of the client would otherwise run with."""
 
     def handler(signum, _frame):
         send_json(ctrl, {"t": "cancel", "sig": signum})
-        if on_exit is not None:
+        if on_exit is not None and not handler.restored:
+            handler.restored = True
             try:
                 on_exit()
             except OSError:
                 pass
-        os._exit(128 + signum)
 
+    handler.restored = False
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(sig, handler)
