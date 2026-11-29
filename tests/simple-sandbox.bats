@@ -18,6 +18,29 @@ setup() {
 }
 
 teardown() {
+    # Multi-process sandboxes deliberately outlive their client invocation, so
+    # every supervisor still running for this test must be stopped (SIGTERM)
+    # BEFORE the state directory is wiped; otherwise rm -rf orphans live
+    # mounts and state files.
+    if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR:-}" ]]; then
+        local pidf pid deadline
+        for pidf in "$XDG_RUNTIME_DIR"/sb/*/pid; do
+            [[ -f "$pidf" ]] || continue
+            pid="$(cat "$pidf" 2>/dev/null)" || continue
+            [[ "$pid" =~ ^[0-9]+$ ]] && kill "$pid" 2>/dev/null
+        done
+        deadline=$((SECONDS + 10))
+        while (( SECONDS < deadline )); do
+            local alive=0
+            for pidf in "$XDG_RUNTIME_DIR"/sb/*/pid; do
+                [[ -f "$pidf" ]] || continue
+                pid="$(cat "$pidf" 2>/dev/null)" || continue
+                [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && alive=1
+            done
+            (( alive == 0 )) && break
+            sleep 0.2
+        done
+    fi
     rm -rf -- "$scratch" "${extra_cleanup[@]}"
 }
 
@@ -33,12 +56,13 @@ assert_die() {
 # ---------- Category 1: pre-exec validation (no real bwrap needed) ----------
 
 @test "refuses a tool planted in the working directory" {
+    command -v bwrap >/dev/null || skip "bwrap not installed"
     mkdir -p "$scratch/fake-project"
-    cp "$(command -v bash)" "$scratch/fake-project/jq"
+    cp "$(command -v bwrap)" "$scratch/fake-project/bwrap"
     cd "$scratch/fake-project"
     PATH="$PWD:$PATH" run env SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
     [ "$status" -ne 0 ]
-    assert_die "refusing to use jq from the working directory"
+    assert_die "refusing to use bwrap from the working directory"
 }
 
 @test "refuses setuid bubblewrap" {
@@ -123,7 +147,7 @@ integration_setup() {
         skip "private-home bind unavailable in this environment"
     fi
     rm -rf -- "$probe_home"
-    export XDG_RUNTIME_DIR="$rt/simple-sandbox-bats-$$"
+    export XDG_RUNTIME_DIR="$rt/b$$"
     mkdir -p "$XDG_RUNTIME_DIR"
     chmod 700 "$XDG_RUNTIME_DIR"
     export XDG_STATE_HOME="$scratch/state"
@@ -135,6 +159,29 @@ integration_setup() {
 
 run_sandbox() {
     run env SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox "$@"
+}
+
+# Run with an explicit idle-grace override (fast lifecycle tests).
+run_sandbox_idle() {
+    local idle="$1"
+    shift
+    run env SIMPLE_SANDBOX_IDLE_GRACE="$idle" \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox "$@"
+}
+
+# Runtime dir of the sandbox keyed by the current PWD (same hashing as the
+# wrapper). Keep it SHORT: the supervisor socket must fit in AF_UNIX sun_path.
+ss_runtime_dir() {
+    local state_id
+    state_id="$(printf '%s' "$PWD" | sha256sum | cut -d' ' -f1)"
+    printf '%s\n' "$XDG_RUNTIME_DIR/sb/$state_id"
+}
+
+# Wait until the supervisor pidfile disappears (sandbox closed).
+ss_wait_gone() {
+    local rt="$1" limit="$2" deadline=$((SECONDS + $2))
+    while [[ -e "$rt/pid" ]] && (( SECONDS < deadline )); do sleep 0.3; done
+    [ ! -e "$rt/pid" ]
 }
 
 @test "cwd is writable, real home stays hidden" {
@@ -253,4 +300,219 @@ run_sandbox() {
     [ "$status" -eq 0 ]
     [ "$(cat "$scratch/overlay/file.txt")" = "before" ]
     [ ! -e "$scratch/overlay/new.txt" ]
+}
+
+# ---------- Category 3: multi-process lifecycle (requires bwrap + python3) ----------
+
+@test "wrapper returns after its own command while the sandbox stays alive" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run_sandbox_idle 120 true
+    [ "$status" -eq 0 ]
+    rt="$(ss_runtime_dir)"
+    [ -f "$rt/pid" ]
+    [ -S "$rt/s" ]
+}
+
+@test "later invocations attach to the same running sandbox" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run_sandbox_idle 120 bash -c 'echo attached > "$HOME/.ss-bats-shared"'
+    [ "$status" -eq 0 ]
+    rt="$(ss_runtime_dir)"
+    pid_before="$(cat "$rt/pid")"
+    run_sandbox_idle 120 bash -c 'test "$(cat "$HOME/.ss-bats-shared")" = attached'
+    [ "$status" -eq 0 ]
+    [ "$(cat "$rt/pid")" = "$pid_before" ]
+    # The marker lives in the private home, never in the real one.
+    [ ! -e "$HOME/.ss-bats-shared" ]
+}
+
+@test "sandbox closes after the last job plus the idle grace" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run_sandbox_idle 5 sleep 1
+    [ "$status" -eq 0 ]
+    # The supervisor must exist after its creator returned...
+    [ -f "$(ss_runtime_dir)/pid" ]
+    # ...and close itself within the grace window afterwards.
+    ss_wait_gone "$(ss_runtime_dir)" 15
+}
+
+@test "normal and signaled exit codes propagate through attach" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run_sandbox_idle 120 sh -c 'exit 42'
+    [ "$status" -eq 42 ]
+    run_sandbox_idle 120 bash -c 'kill -TERM $$'
+    [ "$status" -eq 143 ]
+}
+
+@test "killing a pipe-mode client leaves its job running in the sandbox" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    local state_id marker
+    state_id="$(printf '%s' "$PWD" | sha256sum | cut -d' ' -f1)"
+    marker="$XDG_STATE_HOME/simple-sandbox/$state_id/home/.ss-bats-late"
+    env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        simple-sandbox bash -c 'sleep 2; echo done > "$HOME/.ss-bats-late"' \
+        </dev/null >/dev/null 2>&1 &
+    local client=$!
+    sleep 1
+    kill -9 "$client"
+    wait "$client" 2>/dev/null || true
+    local deadline=$((SECONDS + 15))
+    while [ ! -e "$marker" ] && (( SECONDS < deadline )); do sleep 0.3; done
+    [ -e "$marker" ]
+    [ -f "$(ss_runtime_dir)/pid" ]
+}
+
+@test "concurrent clients share the single sandbox" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    local i
+    for i in 1 2 3; do
+        env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+            simple-sandbox sh -c "echo job-$i >> conc.txt" </dev/null >/dev/null 2>&1 &
+    done
+    wait
+    [ "$(sort "$scratch/project/conc.txt" | tr '\n' ' ')" = "job-1 job-2 job-3 " ]
+}
+
+@test "jobs see the creator env snapshot; late client env does not leak" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        SS_BATS_MARK=orig simple-sandbox true
+    [ "$status" -eq 0 ]
+    run env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        SS_BATS_MARK=leak simple-sandbox sh -c 'test "${SS_BATS_MARK:-unset}" = orig'
+    [ "$status" -eq 0 ]
+}
+
+@test "pipe stdin reaches the job" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    local out
+    out="$(echo hi | env SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox cat)"
+    [ "$out" = "hi" ]
+}
+
+@test "dead supervisor is detected and the sandbox is recreated" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run_sandbox_idle 120 true
+    [ "$status" -eq 0 ]
+    rt="$(ss_runtime_dir)"
+    pid1="$(cat "$rt/pid")"
+    kill -9 "$pid1" 2>/dev/null || true
+    run_sandbox_idle 120 echo recovered
+    [ "$status" -eq 0 ]
+    [[ "$output" == *recovered* ]]
+    pid2="$(cat "$rt/pid")"
+    [ "$pid1" != "$pid2" ]
+}
+
+@test "attach allocates an in-sandbox pty for full-tty clients" {
+    integration_setup
+    command -v script >/dev/null || skip "script(1) not available"
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    local out
+    out="$(script -qec "env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG='$scratch/config.json' simple-sandbox sh -c tty" /dev/null 2>/dev/null | tr -d '\r')"
+    [[ "$out" =~ /dev/pts/[0-9]+ ]]
+}
+
+@test "refuses a malformed idle grace" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run env SIMPLE_SANDBOX_IDLE_GRACE=abc SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -ne 0 ]
+    assert_die "SIMPLE_SANDBOX_IDLE_GRACE"
+}
+
+@test "default grace keeps the empty sandbox alive about one minute" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run env SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -eq 0 ]
+    rt="$(ss_runtime_dir)"
+    [ -f "$rt/pid" ]
+    sleep 5
+    [ -f "$rt/pid" ]
+    ss_wait_gone "$rt" 75
+}
+
+@test "pty attach pumps client stdin into the job" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # Drive a full-tty attach through a real pty so the client selects pty
+    # mode, then feed stdin: the job (cat) must echo the line back. With a
+    # broken data channel the client either dies on a closed fd or the
+    # supervisor drops the job as invalid protocol traffic.
+    out="$(SIMPLE_SANDBOX_IDLE_GRACE=60 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" python3 - <<'PY'
+import os, pty, select, sys, time
+env = dict(os.environ)
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe("simple-sandbox", ["simple-sandbox", "cat"], env)
+deadline = time.time() + 12
+buf = b""
+time.sleep(0.7)
+os.write(fd, b"pty-stdin-marker\n")
+while time.time() < deadline:
+    r, _w, _x = select.select([fd], [], [], 0.5)
+    if not r:
+        continue
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    if b"pty-stdin-marker" in buf:
+        break
+sys.stdout.write(buf.decode(errors="replace"))
+PY
+)"
+    [[ "$out" == *pty-stdin-marker* ]]
+}
+
+@test "pty client that goes away does not hang the supervisor" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # A pty job whose client dies mid-run: the supervisor must tear the
+    # job's terminal down, reap it, and stay responsive.
+    SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" python3 - <<'PY'
+import os, pty, time
+env = dict(os.environ)
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe("simple-sandbox", ["simple-sandbox", "cat"], env)
+os.close(fd)
+os.kill(pid, 9)
+os.waitpid(pid, 0)
+time.sleep(1.5)
+PY
+    run_sandbox_idle 120 echo supervisor-still-healthy
+    [ "$status" -eq 0 ]
+    [[ "$output" == *supervisor-still-healthy* ]]
+    # the orphaned cat must be gone (terminal loss)
+    run_sandbox_idle 120 sh -c '! pgrep -x cat >/dev/null'
+    [ "$status" -eq 0 ]
 }
