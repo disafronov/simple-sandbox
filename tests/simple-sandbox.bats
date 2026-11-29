@@ -565,3 +565,190 @@ PY
     run_sandbox_idle 120 sh -c '! pgrep -f "^sleep 300$" >/dev/null'
     [ "$status" -eq 0 ]
 }
+
+# ---------- Category 4: process accounting and event-loop backpressure ----------
+
+@test "orphaned descendants keep the sandbox alive until they finish" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # The command daemonizes a child and exits immediately: its exit code is
+    # what the client must return, while the sandbox has to survive until the
+    # orphan (reparented to the in-namespace reaper) is gone.
+    run_sandbox_idle 1 bash -c 'sleep 6 >/dev/null 2>&1 & exit 0'
+    [ "$status" -eq 0 ]
+    rt="$(ss_runtime_dir)"
+    sleep 3
+    # Well past the idle grace, the sandbox must still exist for the orphan.
+    [ -f "$rt/pid" ]
+    run_sandbox_idle 1 echo alive-after-orphan
+    [ "$status" -eq 0 ]
+    [[ "$output" == *alive-after-orphan* ]]
+    # After the orphan finishes, the sandbox closes on its own after grace.
+    ss_wait_gone "$rt" 20
+}
+
+@test "a client that stops reading pty output cannot stall other clients" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # Full-tty client whose terminal consumer never reads: the job floods the
+    # pty, the supervisor must apply backpressure without blocking its loop.
+    SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        python3 - <<'PY' >/dev/null 2>&1 &
+import os, pty, time
+env = dict(os.environ)
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe("simple-sandbox", ["simple-sandbox", "yes"], env)
+time.sleep(15)
+os.kill(pid, 9)
+PY
+    local hog=$!
+    sleep 2
+    rt="$(ss_runtime_dir)"
+    local pid_before
+    pid_before="$(cat "$rt/pid" 2>/dev/null)"
+    [ -n "$pid_before" ]
+    sleep 3
+    local out rc
+    out=$(timeout 10 env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox echo second-client)
+    rc=$?
+    [ "$rc" -eq 0 ]
+    [[ "$out" == *second-client* ]]
+    # The same supervisor must have served it: a blocked loop would leave the
+    # pings unanswered, the launcher would kill and respawn the sandbox, and
+    # the first client's job would be gone.
+    [ "$(cat "$rt/pid" 2>/dev/null)" = "$pid_before" ]
+    run_sandbox_idle 120 sh -c 'pgrep -x yes >/dev/null'
+    [ "$status" -eq 0 ]
+    kill "$hog" 2>/dev/null || true
+    wait "$hog" 2>/dev/null || true
+}
+
+@test "pty input survives the pty buffer: every byte reaches the job" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # 1 MiB of 'x' through a raw pty into cat: partial writes into the job's
+    # pty must be completed, not silently truncated, or the echo comes back
+    # short.
+    local out
+    out=$(SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        python3 - <<'PY'
+import os, pty, select, sys, time
+env = dict(os.environ)
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe("simple-sandbox", ["simple-sandbox", "sh", "-c",
+                                  "stty raw; printf READY; exec cat"], env)
+deadline = time.time() + 45
+# Wait for the job's raw mode marker: feeding earlier would be echoed by the
+# terminal line discipline and inflate the count.
+while True:
+    r, _w, _x = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            if b"READY" in os.read(fd, 65536):
+                break
+        except OSError:
+            break
+    if time.time() >= deadline:
+        break
+target = 1000000
+sent = 0
+seen = 0
+chunk = b"x" * 8192
+deadline = time.time() + 45
+while time.time() < deadline and (sent < target or seen < target):
+    r, w, _x = select.select([fd], [fd] if sent < target else [], [], 0.2)
+    if w:
+        try:
+            sent += os.write(fd, chunk[:min(len(chunk), target - sent)])
+        except OSError:
+            pass
+    if r:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        seen += data.count(b"x")
+sys.stdout.write(str(seen))
+PY
+)
+    # Every fed byte must come back; the terminal may echo a few bytes while
+    # modes are switching, so the count can exceed the target slightly.
+    [ "$out" -ge 1000000 ]
+}
+
+@test "a slow terminal does not lose output (partial writes are completed)" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # The consumer reads in 1 KiB slices: the client's writes to its terminal
+    # are partial and must be completed instead of dropping the remainder.
+    local out
+    out=$(SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        python3 - <<'PY'
+import os, pty, select, sys, time
+env = dict(os.environ)
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe("simple-sandbox", ["simple-sandbox", "sh", "-c",
+                                  "yes x | head -c 2000000"], env)
+seen = 0
+deadline = time.time() + 90
+while time.time() < deadline:
+    r, _w, _x = select.select([fd], [], [], 0.2)
+    if not r:
+        continue
+    try:
+        data = os.read(fd, 1024)
+    except OSError:
+        break
+    if not data:
+        break
+    seen += data.count(b"x")
+    time.sleep(0.005)
+sys.stdout.write(str(seen))
+PY
+)
+    [ "$out" = "1000000" ]
+}
+
+@test "terminal output is not lost when the command finishes" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # 2,000,000 bytes of "x\n" through a real pty: the client must receive
+    # every single x. A supervisor that closes the master before draining the
+    # pty buffer drops the tail.
+    local out
+    out=$(SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        python3 - <<'PY'
+import os, pty, select, sys, time
+env = dict(os.environ)
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe("simple-sandbox", ["simple-sandbox", "sh", "-c",
+                                  "yes x | head -c 2000000"], env)
+buf = bytearray()
+deadline = time.time() + 60
+while time.time() < deadline:
+    r, _w, _x = select.select([fd], [], [], 0.5)
+    if not r:
+        continue
+    try:
+        chunk = os.read(fd, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+sys.stdout.write(str(buf.count(b"x")))
+PY
+)
+    [ "$out" = "1000000" ]
+}

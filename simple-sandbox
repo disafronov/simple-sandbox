@@ -49,6 +49,15 @@ import tty
 PROTOCOL_VERSION = 1
 IDLE_GRACE_DEFAULT = "60"
 
+# Supervisor I/O limits. All sockets and the pty master are non-blocking; the
+# supervisor queues writes itself so no syscall in its event loop can stall
+# other clients. IO_CAP bounds each direction of a pty stream (backpressure:
+# producers are paused while their destination buffer is full), IO_CHUNK is
+# one read/write slice, MAX_LINE bounds protocol line buffering.
+IO_CHUNK = 65536
+IO_CAP = 1 << 20
+MAX_LINE = 1 << 20
+
 # Internal role markers. Namespaced with the tool name so a user command can
 # never collide with them by accident.
 ROLE_SUPERVISOR = "--simple-sandbox-supervisor"
@@ -178,6 +187,145 @@ def supervisor_main(argv):
     conns = {}    # fd -> conn dict; a conn owns either a socket object or a
                   # raw fd (the pty master), never both.
 
+    def queue_json(conn, obj):
+        """Queue one control message and try to flush it right away. If the
+        peer is not reading, the message stays in the bounded buffer and the
+        loop's writability set picks it up later."""
+        if conn.get("sock") is None:
+            return
+        conn["out"] += (json.dumps(obj) + "\n").encode()
+        if len(conn["out"]) > IO_CAP:
+            # A client that ignores its control channel must not be able to
+            # grow supervisor memory without bound.
+            close_conn(conn)
+            return
+        flush_out(conn)
+
+    def finish_data_conn(conn):
+        pending_exit = conn.pop("pending_exit", None)
+        close_conn(conn)
+        if pending_exit is not None:
+            deliver_exit(*pending_exit)
+
+    def flush_out(conn):
+        """Non-blocking flush of a socket conn's queued bytes."""
+        if conn.get("sock") is None:
+            return
+        out = conn["out"]
+        if out:
+            try:
+                sent = conn["sock"].send(out)
+            except BlockingIOError:
+                sent = 0
+            except OSError:
+                sent = -1
+            if sent < 0:
+                out.clear()
+                job = conn.get("job")
+                if conn["kind"] == "data" and job is not None:
+                    terminal_loss(job)
+                else:
+                    close_conn(conn)
+                return
+            if sent:
+                del out[:sent]
+        if not out:
+            if conn.get("pending_exit") is not None:
+                finish_data_conn(conn)
+            elif conn.get("close_when_drained"):
+                close_conn(conn)
+
+    def deliver_exit(ctrl_fd, code):
+        """Send the job status, but only once all queued terminal output has
+        been flushed (see finish_job): the client must see every byte before
+        it sees the exit."""
+        if ctrl_fd is None:
+            return
+        conn = conns.get(ctrl_fd)
+        if conn is None or conn.get("sock") is None:
+            return
+        queue_json(conn, {"t": "exit", "code": code})
+        conn["close_when_drained"] = True
+        flush_out(conn)
+
+    def drain_master(job):
+        """Read everything the pty still buffers before the master is
+        dropped, so a command that writes and exits immediately loses no
+        output (the pty keeps those bytes readable until the buffer empties,
+        even after the slave closes)."""
+        master = job.get("master")
+        data_fd = job.get("data")
+        if master is None or data_fd is None:
+            return
+        data_conn = conns.get(data_fd)
+        if data_conn is None:
+            return
+        while True:
+            try:
+                chunk = os.read(master, IO_CHUNK)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            data_conn["out"] += chunk
+        flush_out(data_conn)
+
+    def flush_master_input(job):
+        """Non-blocking flush of queued client stdin into the job's pty."""
+        buf = job.get("stdin_buf")
+        master = job.get("master")
+        if not buf or master is None:
+            return
+        try:
+            sent = os.write(master, buf)
+        except BlockingIOError:
+            return
+        except OSError:
+            terminal_loss(job)
+            return
+        if sent:
+            del buf[:sent]
+
+    def user_processes():
+        """Live user processes in this PID namespace, excluding the bubblewrap
+        reaper (pid 1) and the supervisor itself. Children whose parents died
+        are reparented to the reaper, not to the supervisor, so the jobs dict
+        alone undercounts the sandbox: a command that daemonizes a child and
+        exits must not let the idle grace kill that child."""
+        self_pid = os.getpid()
+        found = set()
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return found
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid <= 1 or pid == self_pid:
+                continue
+            try:
+                with open("/proc/%d/stat" % pid, "rb") as fh:
+                    stat_line = fh.read()
+            except OSError:
+                continue
+            rparen = stat_line.rfind(b")")
+            if rparen < 0 or rparen + 2 >= len(stat_line):
+                continue
+            if stat_line[rparen + 2:rparen + 3] in (b"Z", b"X"):
+                continue  # already terminated, only the reaper still sees it
+            found.add(pid)
+        return found
+
+    def active_now():
+        if jobs or hellos:
+            return True
+        if any(c["kind"] in ("hello", "data") for c in conns.values()):
+            return True
+        return bool(user_processes())
+
     def close_conn(conn):
         conns.pop(conn["fd"], None)
         if conn.get("sock") is not None:
@@ -218,18 +366,31 @@ def supervisor_main(argv):
             code = 128 + os.WTERMSIG(status)
         else:
             code = os.WEXITSTATUS(status)
-        for key in ("ctrl", "data", "master"):
-            fd = job.get(key)
-            if fd is None:
-                continue
-            job[key] = None
-            conn = conns.get(fd)
-            if conn is not None:
-                if key == "ctrl" and conn.get("sock") is not None:
-                    send_json(conn["sock"], {"t": "exit", "code": code})
-                close_conn(conn)
+        ctrl_fd = job.get("ctrl")
+        data_fd = job.get("data")
+        # Collect the pty tail BEFORE dropping the master: bytes written just
+        # before exit are still buffered in the pty and must reach the client.
+        drain_master(job)
+        master_fd = job.get("master")
+        job["master"] = None
+        if master_fd is not None:
+            master_conn = conns.pop(master_fd, None)
+            if master_conn is not None:
+                close_conn(master_conn)
             else:
-                close_raw(fd)
+                close_raw(master_fd)
+        data_conn = conns.get(data_fd) if data_fd is not None else None
+        if data_conn is not None and data_conn.get("out"):
+            # The client is still draining terminal output: report the exit
+            # status only after the data channel is fully flushed, otherwise
+            # the tail of the output would be lost.
+            data_conn["pending_exit"] = (ctrl_fd, code)
+            if ctrl_fd is not None and ctrl_fd in conns:
+                conns[ctrl_fd]["job"] = None
+            return
+        if data_conn is not None:
+            close_conn(data_conn)
+        deliver_exit(ctrl_fd, code)
 
     def spawn_job(hello, ctrl_fd=None, data_fd=None, stdio_fds=None):
         argv = decode_argv(hello.get("argv", []))
@@ -239,6 +400,9 @@ def supervisor_main(argv):
         master = slave = None
         if use_pty:
             master, slave = pty.openpty()
+            # The master is driven by the event loop only; the slave stays
+            # blocking for the job itself.
+            os.set_blocking(master, False)
             ws = hello.get("winsize")
             if ws and len(ws) == 2:
                 set_winsize_target(master, ws[0], ws[1])
@@ -267,7 +431,8 @@ def supervisor_main(argv):
         close_raw(slave)
         for fd in (stdio_fds or []):
             close_raw(fd)
-        job = {"pid": pid, "ctrl": ctrl_fd, "data": data_fd, "master": master}
+        job = {"pid": pid, "ctrl": ctrl_fd, "data": data_fd, "master": master,
+               "stdin_buf": bytearray()}
         jobs[pid] = job
         if ctrl_fd is not None and ctrl_fd in conns:
             conns[ctrl_fd]["job"] = job
@@ -314,7 +479,7 @@ def supervisor_main(argv):
             detach_conn(conn)
             return
         conn["kind"] = "ctrl"
-        send_json(conn["sock"], {"t": "ok"})
+        queue_json(conn, {"t": "ok"})
         if mode == "pipes":
             fds = conn.pop("fds", [])
             spawn_job(msg, ctrl_fd=conn["fd"], stdio_fds=fds)
@@ -337,8 +502,9 @@ def supervisor_main(argv):
             return
         kind = msg.get("t")
         if kind == "ping":
-            send_json(conn["sock"], {"t": "pong", "v": PROTOCOL_VERSION})
-            close_conn(conn)
+            queue_json(conn, {"t": "pong", "v": PROTOCOL_VERSION})
+            conn["close_when_drained"] = True
+            flush_out(conn)
             return
         if kind == "hello":
             handle_hello(conn, msg)
@@ -369,9 +535,11 @@ def supervisor_main(argv):
     def on_readable(conn):
         sock = conn.get("sock")
         if conn["kind"] == "data":
-            # Raw client stdin -> pty master. No framing on this channel.
+            # Raw client stdin -> pty master, through a bounded buffer.
             try:
-                chunk = sock.recv(65536)
+                chunk = sock.recv(IO_CHUNK)
+            except BlockingIOError:
+                return
             except OSError:
                 chunk = b""
             if chunk == b"":
@@ -379,10 +547,8 @@ def supervisor_main(argv):
                 return
             job = conn.get("job")
             if job is not None and job.get("master") is not None:
-                try:
-                    os.write(job["master"], chunk)
-                except OSError:
-                    detach_conn(conn)
+                job["stdin_buf"] += chunk
+                flush_master_input(job)
             return
         if sock is not None:
             try:
@@ -391,7 +557,9 @@ def supervisor_main(argv):
                     if fds:
                         conn["fds"] = (conn.get("fds") or []) + fds
                 else:
-                    chunk = sock.recv(65536)
+                    chunk = sock.recv(IO_CHUNK)
+            except BlockingIOError:
+                return
             except OSError:
                 detach_conn(conn)
                 return
@@ -401,10 +569,14 @@ def supervisor_main(argv):
             for line in conn["lines"].feed(chunk):
                 if conn["fd"] in conns:
                     handle_line(conn, line)
+            if len(conn["lines"].buf) > MAX_LINE:
+                detach_conn(conn)
             return
         # Raw pty master traffic -> the client's data channel.
         try:
-            chunk = os.read(conn["fd"], 65536)
+            chunk = os.read(conn["fd"], IO_CHUNK)
+        except BlockingIOError:
+            return
         except OSError:
             chunk = b""
         job = conn.get("job")
@@ -419,10 +591,8 @@ def supervisor_main(argv):
         if job is not None and job.get("data") is not None:
             data_conn = conns.get(job["data"])
             if data_conn is not None and data_conn.get("sock") is not None:
-                try:
-                    data_conn["sock"].sendall(chunk)
-                except OSError:
-                    terminal_loss(job)
+                data_conn["out"] += chunk
+                flush_out(data_conn)
 
     def on_signal(signum, frame):
         raise SystemExit(0)
@@ -449,21 +619,40 @@ def supervisor_main(argv):
                     if ctrl["fd"] in conns:
                         close_conn(ctrl)
 
-            active = bool(jobs or hellos or any(
-                c["kind"] in ("hello", "data") for c in conns.values()))
+            active = active_now()
             if active:
                 idle_deadline = None
             elif idle_deadline is None:
                 idle_deadline = now + idle
 
             rlist = [listener]
+            wlist = []
             for conn in conns.values():
-                rlist.append(conn["sock"]
-                             if conn.get("sock") is not None else conn["fd"])
+                fd = conn["fd"]
+                if conn.get("sock") is None:
+                    # Raw pty master: write queued stdin, read job output
+                    # unless the far side (client socket) is at the cap
+                    # (backpressure instead of unbounded buffering).
+                    job = conn.get("job")
+                    if job is not None and job["stdin_buf"]:
+                        wlist.append(fd)
+                    data_conn = (conns.get(job.get("data"))
+                                 if job is not None else None)
+                    if data_conn is None or len(data_conn["out"]) < IO_CAP:
+                        rlist.append(fd)
+                else:
+                    if conn["kind"] == "data":
+                        job = conn.get("job")
+                        if job is None or len(job["stdin_buf"]) < IO_CAP:
+                            rlist.append(conn["sock"])
+                    else:
+                        rlist.append(conn["sock"])
+                    if conn["out"]:
+                        wlist.append(conn["sock"])
             timeout = 1.0
             if idle_deadline is not None:
                 timeout = max(0.05, min(timeout, idle_deadline - now))
-            ready, _w, _x = select.select(rlist, [], [], timeout)
+            ready, writable, _x = select.select(rlist, wlist, [], timeout)
 
             for source in ready:
                 if source is listener:
@@ -474,17 +663,31 @@ def supervisor_main(argv):
                     if not peer_allowed(csock):
                         csock.close()
                         continue
+                    csock.setblocking(False)
                     fd = csock.fileno()
                     conns[fd] = {"fd": fd, "kind": "hello", "sock": csock,
-                                 "lines": LineBuf()}
+                                 "lines": LineBuf(), "out": bytearray(),
+                                 "close_when_drained": False}
                     continue
                 fd = source if isinstance(source, int) else source.fileno()
                 conn = conns.get(fd)
                 if conn is not None:
                     on_readable(conn)
 
+            for source in writable:
+                fd = source if isinstance(source, int) else source.fileno()
+                conn = conns.get(fd)
+                if conn is None:
+                    continue
+                if conn.get("sock") is None:
+                    job = conn.get("job")
+                    if job is not None:
+                        flush_master_input(job)
+                else:
+                    flush_out(conn)
+
             if idle_deadline is not None and now >= idle_deadline \
-                    and not (jobs or hellos):
+                    and not active_now():
                 break
     finally:
         for conn in list(conns.values()):
@@ -603,6 +806,22 @@ def current_winsize(fd):
         return 24, 80
 
 
+def write_all(fd, data):
+    """Write every byte of `data` to `fd`: a blocking pty write can accept a
+    partial chunk, and dropping the remainder would corrupt terminal output."""
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except BlockingIOError:
+            continue
+        except OSError:
+            return
+        if written <= 0:
+            return
+        view = view[written:]
+
+
 def client_pty(ctrl, lines, sock_path, rest):
     nonce = os.urandom(8).hex()
     rows, cols = current_winsize(sys.stdout.fileno())
@@ -663,10 +882,7 @@ def client_pty(ctrl, lines, sock_path, rest):
                     except OSError:
                         pass
                 else:
-                    try:
-                        os.write(stdout_fd, chunk)
-                    except OSError:
-                        pass
+                    write_all(stdout_fd, chunk)
             if ctrl in ready:
                 try:
                     chunk = ctrl.recv(65536)
@@ -705,10 +921,7 @@ def drain_socket(sock, out_fd):
                 return
             if not chunk:
                 return
-            try:
-                os.write(out_fd, chunk)
-            except OSError:
-                return
+            write_all(out_fd, chunk)
     except (OSError, ValueError):
         return
 
