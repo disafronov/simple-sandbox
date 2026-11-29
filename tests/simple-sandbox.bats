@@ -376,12 +376,13 @@ ss_wait_gone() {
     integration_setup
     mkdir -p "$scratch/project"
     cd "$scratch/project"
-    local i
+    local i pids=()
     for i in 1 2 3; do
         env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
             simple-sandbox sh -c "echo job-$i >> conc.txt" </dev/null >/dev/null 2>&1 &
+        pids+=("$!")
     done
-    wait
+    for i in "${pids[@]}"; do wait "$i"; done
     [ "$(sort "$scratch/project/conc.txt" | tr '\n' ' ')" = "job-1 job-2 job-3 " ]
 }
 
@@ -642,6 +643,10 @@ pid, fd = pty.fork()
 if pid == 0:
     os.execvpe("simple-sandbox", ["simple-sandbox", "sh", "-c",
                                   "stty raw; printf READY; exec cat"], env)
+# The driver both writes the input and reads the echo: a blocking write can
+# deadlock against the very backpressure this test provokes, so the master
+# is non-blocking and every op checks it after select.
+os.set_blocking(fd, False)
 deadline = time.time() + 45
 # Wait for the job's raw mode marker: feeding earlier would be echoed by the
 # terminal line discipline and inflate the count.
@@ -651,6 +656,8 @@ while True:
         try:
             if b"READY" in os.read(fd, 65536):
                 break
+        except BlockingIOError:
+            pass
         except OSError:
             break
     if time.time() >= deadline:
@@ -665,11 +672,15 @@ while time.time() < deadline and (sent < target or seen < target):
     if w:
         try:
             sent += os.write(fd, chunk[:min(len(chunk), target - sent)])
+        except BlockingIOError:
+            pass
         except OSError:
             pass
     if r:
         try:
             data = os.read(fd, 65536)
+        except BlockingIOError:
+            data = b""
         except OSError:
             break
         if not data:
@@ -698,6 +709,7 @@ pid, fd = pty.fork()
 if pid == 0:
     os.execvpe("simple-sandbox", ["simple-sandbox", "sh", "-c",
                                   "yes x | head -c 2000000"], env)
+os.set_blocking(fd, False)
 seen = 0
 deadline = time.time() + 90
 while time.time() < deadline:
@@ -706,6 +718,8 @@ while time.time() < deadline:
         continue
     try:
         data = os.read(fd, 1024)
+    except BlockingIOError:
+        continue
     except OSError:
         break
     if not data:
