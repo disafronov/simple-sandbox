@@ -32,7 +32,7 @@ Configuration is optional and exists only to extend this baseline with path-spec
 - **Configurable path policies** — optional `hide`, `readonly`, `expose` and `overlay` rules for individual paths.
 - **Hierarchical path policies** — parent paths are applied before child paths, allowing narrow exceptions inside broader rules without depending on configuration order.
 - **Environment sanitization** — canonical `TMPDIR`, `XDG_RUNTIME_DIR` and `HOME`, plus an optional `unset` list for sensitive environment variables. The environment is a **creation-time snapshot**: jobs started by later attaches run with the environment of the invocation that created the sandbox, keeping behavior deterministic.
-- **Crash-tolerant** — if the supervisor dies, every sandboxed process dies with it (the PID namespace collapses); the next invocation detects the stale state and recreates the sandbox. A dead *client* never harms its job's sandbox: Ctrl-C/TERM/HUP cancel the job cooperatively (the client forwards the signal before exiting), while a crashed or `SIGKILL`ed client leaves the job running to completion.
+- **Crash-tolerant** — if the supervisor dies, every sandboxed process dies with it (the PID namespace collapses); the next invocation detects the stale state and recreates the sandbox. A dead *client* never harms its job's sandbox: `SIGINT`/`SIGTERM`/`SIGHUP` are forwarded to the job like a terminal would (the client keeps waiting and reports the job's real status), while a crashed or `SIGKILL`ed pipe-mode client simply detaches the job.
 - **Trusted launcher** — the launcher is a single Python file with a pinned `#!/usr/bin/python3` shebang, so the interpreter is never resolved through `PATH`; `bwrap` is resolved to a canonical absolute path before use and rejected if it resides in the working directory or carries setuid. The in-sandbox supervisor and the attach client are ordinary functions in the **same file**, selected by a namespaced `--simple-sandbox-*` role marker; the file is bind-mounted read-only at its own path so the roles can execute it, with `python3 -I -S` (isolated interpreter: no site-packages, no environment-driven import paths). The whole codebase is one plain-Python file — no embedded source strings.
 - **Runtime validation** — verifies bind-mount support and, only when the `overlay` path policy is used, overlay support; validates `XDG_RUNTIME_DIR` ownership and permissions; refuses symlinked state paths; creates private runtime state with `0700` permissions; checks `SO_PEERCRED` on every supervisor connection.
 - **Strict policy validation** — configuration is strictly validated; invalid paths, conflicting rules, attempts to apply policies to `/`, and malformed environment variable names abort startup.
@@ -118,7 +118,17 @@ Operational notes:
 
 - The supervisor records its pid in the sandbox runtime directory; the documented emergency close is
   `kill "$(cat "$XDG_RUNTIME_DIR/sb/<id>/pid")"` (no dedicated subcommand by design).
-- Killing a *client* never kills the sandbox. Terminal-style signals (`SIGINT`, `SIGTERM`, `SIGHUP`) received by the client are forwarded to its job's process group before the client exits with `128+signal`, so Ctrl-C cancels the command just as in the one-shot 1.0.x behavior. A crash or `SIGKILL` of the client, by contrast, intentionally leaves the job running to completion (detached by design); in pty mode a vanished terminal additionally sends the job its usual hangup.
+- Killing a *client* never kills the sandbox. The client behaves like the
+  job's controlling terminal: `SIGINT`/`SIGTERM`/`SIGHUP` received by the
+  client are forwarded verbatim to the job's process group, the client
+  keeps waiting, and it exits with the job's **real** status (130 only if
+  the job actually died of SIGINT). Repeated Ctrl-C is repeated SIGINT —
+  there is no auto-escalation to SIGKILL, exactly like a terminal; a
+  signal-ignoring job survives it and must be killed by a signal it does
+  not trap. The one mode difference is ontological and matches `docker
+  exec`: `SIGKILL` of a pty-mode client is a lost terminal (the job gets
+  HUP), `SIGKILL` or a crash of a pipe-mode client is `disown` (the job
+  runs on).
 - A crashed supervisor tears the whole sandbox down (PID-namespace collapse); the next invocation cleans up stale files and recreates it.
 - Because the sandbox outlives the invocation that created it, sandboxed processes do **not** die when their launcher exits. This replaces the old `--die-with-parent` contract, which is incompatible with a shared long-lived sandbox.
 
