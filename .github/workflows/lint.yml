@@ -1,0 +1,23 @@
+name: Lint
+
+on:
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  python:
+    name: Ruff
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install ruff
+        run: pipx install ruff
+
+      - name: Ruff check
+        run: ruff check --isolated --select E4,E7,E9,F --output-format=github simple-sandbox
