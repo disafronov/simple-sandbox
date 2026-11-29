@@ -1,3 +1,9 @@
+## [1.1.2](https://github.com/disafronov/simple-sandbox/compare/v1.1.1...v1.1.2) (2026-11-29)
+
+### Bug Fixes
+
+* bound supervisor buffers at job completion and on every read path ([d064d51](https://github.com/disafronov/simple-sandbox/commit/d064d51806b3211a5e6d8b3d413abef9c8a5e5a8))
+
 ## [1.1.1](https://github.com/disafronov/simple-sandbox/compare/v1.1.0...v1.1.1) (2026-11-29)
 
 ### Bug Fixes
