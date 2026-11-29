@@ -6,54 +6,74 @@
 
 """simple-sandbox: a thin, hardened bubblewrap wrapper.
 
-Roles (single file, selected by argv):
+One file is the source, the artifact and the payload. Roles are selected by
+argv (guarded by an internal marker, see _dispatch):
+
   * launcher    -- validates the environment, resolves tools, computes bwrap
                    mounts, creates or reuses the per-workdir sandbox daemon;
   * supervisor  -- runs INSIDE the sandbox as its long-lived main process;
                    accepts jobs over a unix socket and exits once the last job
                    finished and an idle grace expired;
   * client      -- the attach path: submits one command to the supervisor,
-                   wires stdio (pty or passed fds), exits with the job status.
+                   wires stdio (pty or passed fds), exits with the job status;
+  * ping        -- one-shot liveness probe of the supervisor socket.
 
-The supervisor and client sources live in SS_PAYLOAD below and run via
-`python3 -c`: the sandbox may not be able to read THIS file (HOME is replaced
-by the private home inside the sandbox), and one shared constant keeps the
-two protocol endpoints from drifting apart.
+The sandbox normally cannot read THIS file (HOME is replaced by the private
+home), so the launcher adds `--ro-bind SELF SELF`: the script mounts itself
+read-only at its own path and the in-sandbox roles execute from it
+(`python3 -I -S SELF --simple-sandbox-...`). No embedded source strings,
+nothing extra to build, and the whole codebase stays lintable as plain
+Python.
 """
 
+import array
+import base64
 import fcntl
 import hashlib
 import json
 import os
+import pty
 import re
+import select
 import shutil
 import signal
-import stat as statmod
-import subprocess
-import sys
-import time
-
-# --------------------------------------------------------------------------
-# Embedded payload: supervisor + client + ping roles (executed via -c).
-# --------------------------------------------------------------------------
-SS_PAYLOAD = r'''
-import array
-import base64
-import fcntl
-import json
-import os
-import pty
-import select
-import signal
 import socket
+import stat as statmod
 import struct
+import subprocess
 import sys
 import termios
 import time
 import tty
 
 PROTOCOL_VERSION = 1
+IDLE_GRACE_DEFAULT = "60"
 
+# Internal role markers. Namespaced with the tool name so a user command can
+# never collide with them by accident.
+ROLE_SUPERVISOR = "--simple-sandbox-supervisor"
+ROLE_CLIENT = "--simple-sandbox-client"
+ROLE_PING = "--simple-sandbox-ping"
+RESERVED_ROLES = (ROLE_SUPERVISOR, ROLE_CLIENT, ROLE_PING)
+
+# Set by the launcher on every internal role invocation. It only prevents a
+# user command from accidentally tripping over a role marker: same-uid code
+# can set it freely, and the supervisor (inside the sandbox) is not a
+# privilege boundary against same-uid code anyway (ptrace is possible).
+INTERNAL_ENV = "SIMPLE_SANDBOX_INTERNAL"
+
+# This file and the interpreter, canonicalized once.
+SELF = os.path.realpath(__file__)
+INTERPRETER = os.path.realpath(sys.executable)
+
+VAR_RE = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+# --------------------------------------------------------------------------
+# Protocol helpers (supervisor and client sides)
+# --------------------------------------------------------------------------
 
 def send_json(sock, obj):
     try:
@@ -130,7 +150,9 @@ def set_winsize_target(fd, rows, cols):
         pass
 
 
-# --------------------------- supervisor role ------------------------------
+# --------------------------------------------------------------------------
+# Supervisor role
+# --------------------------------------------------------------------------
 
 def supervisor_main(argv):
     values, _rest = parse_options(argv, {"--socket", "--idle"})
@@ -468,7 +490,9 @@ def supervisor_main(argv):
                 pass
 
 
-# ------------------------------ client role -------------------------------
+# --------------------------------------------------------------------------
+# Client and ping roles
+# --------------------------------------------------------------------------
 
 def connect_supervisor(sock_path, attempts=1, delay=0.1):
     last_err = None
@@ -535,7 +559,7 @@ def client_main(argv):
 def current_winsize(fd):
     try:
         rows, cols = struct.unpack(
-            "HHHH", fcntl.ioctl(fd, termios.TIOCSWINSZ, b"\x00" * 8))[:2]
+            "HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8))[:2]
         return max(rows, 1), max(cols, 1)
     except OSError:
         return 24, 80
@@ -674,28 +698,9 @@ def ping_main(argv):
     sys.exit(1)
 
 
-_role = sys.argv[1] if len(sys.argv) > 1 else ""
-if _role == "--ss-supervisor":
-    supervisor_main(sys.argv[2:])
-elif _role == "--ss-client":
-    client_main(sys.argv[2:])
-elif _role == "--ss-ping":
-    ping_main(sys.argv[2:])
-else:
-    sys.stderr.write("error: unknown payload role\n")
-    sys.exit(2)
-'''
-
 # --------------------------------------------------------------------------
 # Launcher
 # --------------------------------------------------------------------------
-
-IDLE_GRACE_DEFAULT = "60"
-RESERVED_ROLES = ("--ss-supervisor", "--ss-client", "--ss-ping")
-
-VAR_RE = re.compile(
-    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
-NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # Module-level runtime paths, filled by main() (used for error reporting).
 supervisor_log = None
@@ -782,7 +787,7 @@ def find_supervisor_pid(bwrap_pid):
         for kid in _children(reaper):
             try:
                 with open("/proc/%d/cmdline" % kid, "rb") as fh:
-                    if b"--ss-supervisor" in fh.read():
+                    if ROLE_SUPERVISOR.encode() in fh.read():
                         return kid
             except OSError:
                 continue
@@ -791,10 +796,14 @@ def find_supervisor_pid(bwrap_pid):
     return bwrap_pid
 
 
+def internal_env():
+    return dict(os.environ, **{INTERNAL_ENV: "1"})
+
+
 def run_payload(role, *extra):
     return subprocess.run(
-        [sys.executable, "-I", "-S", "-c", SS_PAYLOAD, role] + list(extra),
-        stdin=subprocess.DEVNULL, capture_output=True)
+        [INTERPRETER, "-I", "-S", SELF, role] + list(extra),
+        stdin=subprocess.DEVNULL, capture_output=True, env=internal_env())
 
 
 def die_supervisor_failed(rc):
@@ -819,8 +828,6 @@ def main():
     args = sys.argv[1:]
     if not args:
         die("no command specified")
-    if args[0] in RESERVED_ROLES:
-        die("reserved role marker: %s" % args[0])
 
     home = os.environ.get("HOME")
     if not home:
@@ -837,10 +844,9 @@ def main():
     # The interpreter is part of the trust chain: refuse one that lives in
     # the workdir (e.g. an explicit `python3 ./simple-sandbox` under a
     # hostile PATH). The normal shebang path is fixed to /usr/bin/python3.
-    interpreter = os.path.realpath(sys.executable)
-    if is_within(workdir, interpreter):
+    if is_within(workdir, INTERPRETER):
         die("refusing to use the interpreter from the working directory: %s"
-            % interpreter)
+            % INTERPRETER)
 
     bwrap = which("bwrap", workdir)
     if os.stat(bwrap).st_mode & statmod.S_ISUID:
@@ -983,8 +989,8 @@ def main():
     bwrap_args += ["--bind", private_home, home_root]
     if workdir != home_root:
         bwrap_args += ["--bind", workdir, workdir]
-    bwrap_args += ["--tmpfs", "/tmp",
-                   "--bind", runtime_sandbox_root, runtime_root]
+    bwrap_args += ["--tmpfs", "/tmp", "--bind", runtime_sandbox_root,
+                   runtime_root]
 
     resolved, order = {}, []
     for index, (template, action) in enumerate(policies):
@@ -1029,6 +1035,11 @@ def main():
         else:  # pragma: no cover - load_config rejects other values
             die("unknown path policy: %s" % action)
 
+    # Mount this file over its own (possibly private-home-hidden) path so
+    # the supervisor and the roles can be executed from it inside. bwrap
+    # creates the destination parents inside the private home on demand.
+    bwrap_args += ["--ro-bind", SELF, SELF]
+
     for name in unset_vars:
         bwrap_args += ["--unsetenv", name]
 
@@ -1040,21 +1051,23 @@ def main():
         "--setenv", "XDG_RUNTIME_DIR", runtime_root,
         "--chdir", workdir,
         "--",
-        interpreter, "-I", "-S", "-c", SS_PAYLOAD,
-        "--ss-supervisor",
+        INTERPRETER, "-I", "-S", SELF,
+        ROLE_SUPERVISOR,
         "--socket", sandbox_sock,
         "--idle", idle_grace(),
     ]
 
     def ping():
-        return run_payload("--ss-ping", "--socket", supervisor_sock).returncode == 0
+        return run_payload(ROLE_PING, "--socket",
+                           supervisor_sock).returncode == 0
 
     def attach():
         try:
-            os.execv(interpreter,
-                     [interpreter, "-I", "-S", "-c", SS_PAYLOAD,
-                      "--ss-client", "--socket", supervisor_sock, "--"]
-                     + args)
+            os.execve(INTERPRETER,
+                      [INTERPRETER, "-I", "-S", SELF,
+                       ROLE_CLIENT, "--socket", supervisor_sock, "--"]
+                      + args,
+                      internal_env())
         except OSError as err:
             die("cannot start attach client: %s" % err)
 
@@ -1078,7 +1091,7 @@ def main():
             with open(supervisor_pid) as fh:
                 stale_pid = int(fh.read().split()[0])
             with open("/proc/%d/cmdline" % stale_pid, "rb") as fh:
-                if b"--ss-supervisor" in fh.read():
+                if ROLE_SUPERVISOR.encode() in fh.read():
                     os.kill(stale_pid, signal.SIGKILL)
                     time.sleep(0.2)
         except (OSError, ValueError, IndexError):
@@ -1093,7 +1106,8 @@ def main():
         try:
             proc = subprocess.Popen(bwrap_args, stdin=subprocess.DEVNULL,
                                     stdout=log_fd, stderr=log_fd,
-                                    start_new_session=True)
+                                    start_new_session=True,
+                                    env=internal_env())
         finally:
             os.close(log_fd)
         deadline = time.monotonic() + 10.0
@@ -1122,5 +1136,29 @@ def main():
     attach()
 
 
-if __name__ == "__main__":
+# --------------------------------------------------------------------------
+# Role dispatch
+# --------------------------------------------------------------------------
+
+def _dispatch():
+    role = sys.argv[1] if len(sys.argv) > 1 else ""
+    if role in RESERVED_ROLES:
+        # Roles only run for the launcher's own invocations (see
+        # INTERNAL_ENV); a bare role marker from a user is rejected so it
+        # can never hijack a command line.
+        if os.environ.get(INTERNAL_ENV) != "1":
+            die("reserved role marker: %s" % role)
+        # Jobs must never inherit the marker: drop it before spawning.
+        os.environ.pop(INTERNAL_ENV, None)
+        if role == ROLE_SUPERVISOR:
+            supervisor_main(sys.argv[2:])
+        elif role == ROLE_CLIENT:
+            client_main(sys.argv[2:])
+        else:
+            ping_main(sys.argv[2:])
+        return
     main()
+
+
+if __name__ == "__main__":
+    _dispatch()
