@@ -627,6 +627,94 @@ PY
     wait "$hog" 2>/dev/null || true
 }
 
+@test "a flooding descendant cannot stall the supervisor after its job exits" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    # The foreground command exits at once, while its child ignores the
+    # terminal hangup and keeps flooding the pty it still holds open. Draining
+    # that tail must stay bounded: the client has to get the command's own
+    # exit status, the supervisor has to keep its pid and answer pings, and a
+    # parallel client has to be served normally.
+    cat > flooder.py <<'PY'
+import os, signal
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+open("ready", "w").close()
+block = b"x" * 65536
+while True:
+    try:
+        os.write(1, block)
+    except OSError:
+        break
+PY
+    cat > driver.py <<'PY'
+import os, pty, select, sys, time
+report = sys.argv[1]
+env = dict(os.environ)
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe("simple-sandbox",
+               ["simple-sandbox", "sh", "-c",
+                "python3 flooder.py & while [ ! -e ready ]; do sleep 0.01;"
+                " done; sleep 0.2; exit 7"], env)
+os.set_blocking(fd, False)
+seen = 0
+deadline = time.time() + 40
+while time.time() < deadline:
+    r, _w, _x = select.select([fd], [], [], 0.2)
+    if not r:
+        continue
+    try:
+        data = os.read(fd, 65536)
+    except BlockingIOError:
+        continue
+    except OSError:
+        break
+    if not data:
+        break
+    seen += len(data)
+# Never block here: a client stuck behind a stalled drain must turn into a
+# failed assertion, not into a hung test.
+code = -1
+stop = time.time() + 10
+while time.time() < stop:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        code = os.waitstatus_to_exitcode(status)
+        break
+    time.sleep(0.05)
+else:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+with open(report, "w") as fh:
+    fh.write("%d %d\n" % (code, seen))
+PY
+    local report="$scratch/report" driver rt pid_before out rc exit_code bytes
+    SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        python3 driver.py "$report" >/dev/null 2>&1 &
+    driver=$!
+    rt="$(ss_runtime_dir)"
+    local deadline=$((SECONDS + 15))
+    while [[ ! -s "$rt/pid" ]] && (( SECONDS < deadline )); do sleep 0.1; done
+    pid_before="$(cat "$rt/pid" 2>/dev/null)"
+    [ -n "$pid_before" ]
+    # Let the job exit and the drain run before probing the same supervisor.
+    sleep 1
+    out=$(timeout 10 env SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox echo second-client)
+    rc=$?
+    [ "$rc" -eq 0 ]
+    [[ "$out" == *second-client* ]]
+    # A stalled or recreated supervisor would have a different pid here.
+    [ "$(cat "$rt/pid" 2>/dev/null)" = "$pid_before" ]
+    wait "$driver"
+    read -r exit_code bytes < "$report"
+    [ "$exit_code" -eq 7 ]
+    # The pty tail written before the exit must reach the client.
+    [ "$bytes" -gt 0 ]
+}
+
 @test "pty input survives the pty buffer: every byte reaches the job" {
     integration_setup
     mkdir -p "$scratch/project"
