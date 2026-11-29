@@ -353,6 +353,15 @@ def supervisor_main(argv):
                 set_winsize_target(job["master"], msg["rows"],
                                    msg.get("cols", 0))
             return
+        if kind == "cancel" and conn["kind"] == "ctrl":
+            job = conn.get("job")
+            if job is not None:
+                try:
+                    os.killpg(job["pid"],
+                              int(msg.get("sig") or signal.SIGTERM))
+                except (OSError, TypeError, ValueError):
+                    pass
+            return
         # Unknown protocol traffic: drop the connection.
         if conn["kind"] in ("hello", "ctrl"):
             detach_conn(conn)
@@ -530,6 +539,30 @@ def wait_for_line(sock, lines, want):
                 return msg
 
 
+def install_cancel_signals(ctrl, on_exit=None):
+    """Terminal-style death of the client cancels its job (restores the
+    1.0.x Ctrl-C contract): INT/TERM/HUP are forwarded to the job's process
+    group through the supervisor before the client exits. A crash or
+    SIGKILL intentionally keeps the job running (daemon detach semantics).
+    Note: signal.signal overrides an inherited SIG_IGN, which backgrounded
+    invocations of the client would otherwise run with."""
+
+    def handler(signum, _frame):
+        send_json(ctrl, {"t": "cancel", "sig": signum})
+        if on_exit is not None:
+            try:
+                on_exit()
+            except OSError:
+                pass
+        os._exit(128 + signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, handler)
+        except (OSError, ValueError):
+            pass
+
+
 def client_main(argv):
     values, rest = parse_options(argv, {"--socket"})
     sock_path = values["--socket"]
@@ -541,6 +574,7 @@ def client_main(argv):
 
     ctrl = connect_supervisor(sock_path, attempts=20)
     lines = LineBuf()
+    install_cancel_signals(ctrl)
 
     if sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty():
         client_pty(ctrl, lines, sock_path, rest)
@@ -583,6 +617,11 @@ def client_pty(ctrl, lines, sock_path, rest):
     stdin_open = True
     data_open = True
     code = 1
+
+    def restore_termios():
+        termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved)
+
+    install_cancel_signals(ctrl, on_exit=restore_termios)
     try:
         tty.setraw(stdin_fd)
         while True:

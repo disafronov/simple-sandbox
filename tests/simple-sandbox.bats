@@ -516,3 +516,23 @@ PY
     run_sandbox_idle 120 sh -c '! pgrep -x cat >/dev/null'
     [ "$status" -eq 0 ]
 }
+
+@test "SIGINT on a pipe-mode client cancels its job" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        simple-sandbox sleep 300 </dev/null >/dev/null 2>/dev/null &
+    local client rc
+    client=$!
+    sleep 1
+    kill -INT "$client"
+    if wait "$client" 2>/dev/null; then rc=0; else rc=$?; fi
+    [ "$rc" -eq 130 ]
+    # the job itself must be gone from inside the sandbox...
+    run_sandbox_idle 120 sh -c '! pgrep -f "^sleep 300$" >/dev/null'
+    [ "$status" -eq 0 ]
+    # ...while the sandbox survives for the next attach
+    run_sandbox_idle 120 echo still-alive
+    [[ "$output" == *still-alive* ]]
+}
