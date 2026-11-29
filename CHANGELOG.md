@@ -1,3 +1,9 @@
+## [1.1.1](https://github.com/disafronov/simple-sandbox/compare/v1.1.0...v1.1.1) (2026-11-29)
+
+### Bug Fixes
+
+* track all sandbox processes and never block the supervisor loop ([b7585c8](https://github.com/disafronov/simple-sandbox/commit/b7585c8ad7ef77b1f5a1e5ddb7fbd2b317b23bf4))
+
 ## [1.1.0](https://github.com/disafronov/simple-sandbox/compare/v1.0.6...v1.1.0) (2026-11-29)
 
 ### Features
