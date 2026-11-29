@@ -2,7 +2,7 @@
 
 **Lightweight, non-root, filesystem-focused Linux sandboxing via bubblewrap.**
 
-`simple-sandbox` is a thin wrapper around [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`). It builds a minimal execution environment with a read-only host filesystem, fresh `/proc` and `/dev`, a private `/tmp`, and a per-workdir private writable `$HOME`, then runs an arbitrary command inside it.
+`simple-sandbox` is a wrapper around [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`). It builds a minimal execution environment with a read-only host filesystem, fresh `/proc` and `/dev`, a private `/tmp`, and a per-workdir private writable `$HOME`, then runs commands inside it. The sandbox is a per-working-directory **daemon**: several processes may run in it at once, and it closes only when the last one finished.
 
 ## Default contract
 
@@ -21,41 +21,35 @@ Configuration is optional and exists only to extend this baseline with path-spec
 
 ## Features
 
-- **Namespace isolation** — separate PID, mount, IPC, UTS and user namespaces (`--unshare-all`) with `--die-with-parent` so nothing outlives the caller.
+- **Multi-process sandbox** — the first invocation creates the sandbox and runs its command inside it; later invocations from the same working directory **automatically attach** to the running sandbox. Each invocation returns as soon as its own command finishes; the sandbox itself lives until the last internal process is gone (see [Sandbox lifecycle](#sandbox-lifecycle)).
+- **Namespace isolation** — separate PID, mount, IPC, UTS, cgroup and user namespaces (`--unshare-all`), with a supervisor as the sandbox's reaper and job parent.
 - **Read-only host filesystem** — `/` is mounted read-only by default. Only the working directory and paths explicitly exposed by policy may modify the host filesystem.
 - **Fresh `/proc` and minimal `/dev`** — the sandbox gets its own procfs and a newly created minimal device tree instead of the host mounts.
 - **Private `/tmp`** — a fresh tmpfs, plus `TMPDIR=/tmp` for predictable temporary-file behavior.
 - **Writable working directory** — the invocation working directory is bind-mounted read-write from the real project path by design, even when that path lives inside `$HOME` (its destination then resolves inside the private home). Exceptions: when the working directory is `$HOME` itself, no extra bind is added (the private home already provides the writable cwd); a working directory equal to `/` is rejected because root cannot be made writable, and a `$HOME` of `/` is rejected because the real home cannot be hidden.
-- **Per-workdir private writable `$HOME`** — a private bind-mount directory under the sandbox state root hides the real home for the lifetime of the corresponding `XDG_RUNTIME_DIR` instance. Writes inside the sandbox home never reach the real home, sub-path policies under `$HOME` still work, and an explicit policy on `$HOME` itself cannot re-expose the real home.
+- **Per-workdir private writable `$HOME`** — a private bind-mount directory under the sandbox state root hides the real home for the lifetime of the sandbox. Writes inside the sandbox home never reach the real home, sub-path policies under `$HOME` still work, and an explicit policy on `$HOME` itself cannot re-expose the real home.
+- **Interactive attaches** — a client attached from a terminal gets a real pseudo-terminal inside the sandbox (line editing, Ctrl-C to the job, window-size updates). Non-terminal clients keep their pipes/socket fds: `simple-sandbox cat` reads your stdin, and exit codes (including the `128+signal` convention) propagate to the caller.
 - **Configurable path policies** — optional `hide`, `readonly`, `expose` and `overlay` rules for individual paths.
 - **Hierarchical path policies** — parent paths are applied before child paths, allowing narrow exceptions inside broader rules without depending on configuration order.
-- **Environment sanitization** — canonical `TMPDIR`, `XDG_RUNTIME_DIR` and `HOME`, plus an optional `unset` list for sensitive environment variables.
-- **Concurrency-safe** — per-instance `flock` serializes concurrent sandboxes sharing the same per-workdir private home and runtime state so they cannot corrupt each other.
-- **Launcher path checks** — external tools are resolved to canonical absolute paths and rejected if they reside inside the writable working directory. `bash` is pinned via the fixed `#!/bin/bash` shebang for normal script execution. The initial `realpath` invocation occurs before `realpath` itself has been checked; see Limitations.
-- **Runtime validation** — refuses a setuid `bwrap`; verifies bind-mount support and, only when the `overlay` path policy is used, overlay support; validates `XDG_RUNTIME_DIR` ownership and permissions; refuses symlinked state paths; creates private runtime state with `0700` permissions.
+- **Environment sanitization** — canonical `TMPDIR`, `XDG_RUNTIME_DIR` and `HOME`, plus an optional `unset` list for sensitive environment variables. The environment is a **creation-time snapshot**: jobs started by later attaches run with the environment of the invocation that created the sandbox, keeping behavior deterministic.
+- **Crash-tolerant** — if the supervisor dies, every sandboxed process dies with it (the PID namespace collapses); the next invocation detects the stale state and recreates the sandbox. A dead *client* never harms its job's sandbox: in pipe mode the job keeps running, in pty mode it receives its terminal-loss hangup, as if its terminal closed.
+- **Trusted launcher** — the launcher is a single Python file with a pinned `#!/usr/bin/python3` shebang, so the interpreter is never resolved through `PATH`; `bwrap` is resolved to a canonical absolute path before use and rejected if it resides in the working directory or carries setuid. The in-sandbox supervisor and the attach client are embedded sources of the same file, executed with `python3 -I -S` (isolated interpreter: no site-packages, no environment-driven import paths).
+- **Runtime validation** — verifies bind-mount support and, only when the `overlay` path policy is used, overlay support; validates `XDG_RUNTIME_DIR` ownership and permissions; refuses symlinked state paths; creates private runtime state with `0700` permissions; checks `SO_PEERCRED` on every supervisor connection.
 - **Strict policy validation** — configuration is strictly validated; invalid paths, conflicting rules, attempts to apply policies to `/`, and malformed environment variable names abort startup.
-- **Zero privileges** — everything runs as the invoking user. No root privileges and no setuid `bwrap`.
+- **Zero privileges** — everything runs as the invoking user. No root privileges and no setuid `bwrap`. Nobody is root inside the sandbox either: `bwrap` identity-maps the user's uid, which is exactly why attaching from outside the namespace requires the in-sandbox supervisor (plain `nsenter` is refused by the kernel for this mapping).
 
 ---
 
 ## Requirements
 
-`simple-sandbox` resolves every external tool it invokes to a canonical absolute path during startup and aborts if any required dependency is missing or resides inside the writable working directory.
-
-`bash` itself is pinned through the fixed `#!/bin/bash` shebang rather than `#!/usr/bin/env bash`, so it is never resolved through a launcher `PATH`.
+`simple-sandbox` resolves every external tool it invokes to a canonical absolute path during startup and aborts if a required dependency is missing or resides inside the working directory.
 
 | Dependency | Purpose |
 |------------|---------|
-| `bash` | The interpreter; pinned via `#!/bin/bash`. |
+| `/usr/bin/python3` | The interpreter for the launcher, the in-sandbox supervisor and the attach client (Python ≥ 3.8, standard library only). Pinned via the `#!/usr/bin/python3` shebang, never resolved through `PATH`. |
 | `bwrap` | Sandbox engine; must support `--bind`, plus `--overlay-src` for the optional `overlay` path policy, and **must not** be setuid. |
-| `envsubst` | Expands `${VAR}` in configuration paths. |
-| `flock` | Serializes concurrent sandboxes sharing the same per-workdir private home. |
-| `jq` | Parses and strictly validates the JSON configuration. |
-| `realpath` | Canonicalizes paths and resolves policy destinations. |
-| `sha256sum` | Derives sandbox instance identifiers. |
-| `grep`, `cut`, `sort` | Detect features, split hashes and order policy mounts. |
-| `mkdir`, `chmod` | Creates private runtime state with `0700` permissions. |
-| `stat` | Verifies `XDG_RUNTIME_DIR` permissions. |
+
+That is the whole trusted chain: JSON handling, hashing, canonicalization, locking and process supervision are Python standard library. For tests only: `bats`, `bwrap`, and `script(1)` (optional, for the pty checks).
 
 > **Note:** `bwrap` requires Linux user namespaces (typically enabled by default via `kernel.unprivileged_userns_clone`).
 
@@ -77,7 +71,7 @@ Install anywhere in your `PATH`, for example:
 install -m 0755 simple-sandbox ~/.local/bin/simple-sandbox
 ```
 
-No build step is required.
+No build step is required. If your distribution has no `/usr/bin/python3`, point the shebang at your interpreter or install the compatibility symlink.
 
 ---
 
@@ -89,22 +83,44 @@ simple-sandbox command [args...]
 
 `simple-sandbox` accepts a command followed by its arguments.
 
-The current working directory becomes the writable project directory inside the sandbox.
+The current working directory becomes the writable project directory inside the sandbox. If a sandbox for this working directory is already running, the command is executed **inside the existing one** instead of creating a new one.
 
-The wrapper does **not** interpret the command's arguments as its own options. They are forwarded unchanged to the executed command after Bubblewrap's `--` separator.
+The wrapper does **not** interpret the command's arguments as its own options. They are forwarded unchanged after the `--` separator.
 
 Examples:
 
 ```bash
-# Interactive shell
+# Interactive shell (starts the sandbox, or joins the running one)
 simple-sandbox bash
 
 # Build in the current directory
 simple-sandbox make test
 
-# Run a Python script
-simple-sandbox python3 ./tool.py
+# From another terminal while the build is still running:
+simple-sandbox less build.log      # attaches to the same sandbox
+
+# Pipe-friendly one-shots
+make | simple-sandbox grep -c error
 ```
+
+---
+
+## Sandbox lifecycle
+
+A sandbox is a per-working-directory daemon, deliberately detached from any single invocation:
+
+1. **Creation.** The first invocation validates the environment, mounts the sandbox via `bwrap` (detached, new session) and starts the **supervisor** inside it. The supervisor is the parent of every job and the lifetime authority of the namespace.
+2. **Attachment.** The creating invocation — and every later invocation from the same working directory — attaches to the supervisor over a unix socket and runs its command as a job. The command inherits its terminal (as a pty) or its pipes.
+3. **Return.** Each invocation returns as soon as **its own command** finishes, with that command's exit code. Other jobs keep running.
+4. **Closing.** The sandbox closes itself once its last job has exited **and the idle grace (60 seconds) elapsed** without a new connection. The window absorbs gaps between sequential commands (for example, an agent's tool-call latency) so back-to-back invocations reuse the same private `/tmp` and home state.
+
+Operational notes:
+
+- The supervisor records its pid in the sandbox runtime directory; the documented emergency close is
+  `kill "$(cat "$XDG_RUNTIME_DIR/sb/<id>/pid")"` (no dedicated subcommand by design).
+- Killing a *client* never kills the sandbox. In pty mode the job then receives its standard terminal-loss hangup; in pipe mode the job keeps running to completion.
+- A crashed supervisor tears the whole sandbox down (PID-namespace collapse); the next invocation cleans up stale files and recreates it.
+- Because the sandbox outlives the invocation that created it, sandboxed processes do **not** die when their launcher exits. This replaces the old `--die-with-parent` contract, which is incompatible with a shared long-lived sandbox.
 
 ---
 
@@ -112,28 +128,27 @@ simple-sandbox python3 ./tool.py
 
 Persistent sandbox state is keyed by the **SHA-256 digest of the physical invocation working directory** (`pwd -P`).
 
-Each working directory receives its own runtime instance under:
+Each working directory receives its own instance:
 
 ```text
-$XDG_STATE_HOME/simple-sandbox/<sha256(workdir)>/
+$XDG_STATE_HOME/simple-sandbox/<sha256(workdir)>/   (persistent)
+$XDG_RUNTIME_DIR/sb/<sha256(workdir)>/              (session runtime)
 ```
 
 | Path | Purpose |
 |------|---------|
 | `home/` | Private writable `$HOME` (a bind-mounted directory hiding the real home). |
-| `runtime/` | Bound onto `XDG_RUNTIME_DIR` inside the sandbox. |
 | `overlays/<id>/upper,work` | Runtime state for `overlay` path policies. |
-| `lock` | Lifetime `flock` protecting concurrent access. |
+| `lock` | Short `flock` guarding sandbox creation (not held for the sandbox's lifetime). |
+| `sb/<id>/s` | Supervisor control socket (mode `0600`; deliberately short to fit `AF_UNIX` path limits). |
+| `sb/<id>/pid` | Supervisor pid as seen by the creator, for the documented emergency close. |
+| `sb/<id>/log` | Supervisor stdout/stderr, shown on startup failure. |
 
 State is reused by later invocations from the same physical working directory.
 
-`$XDG_STATE_HOME` must be absolute and defaults to `~/.local/state`. Only the sandbox's
-`XDG_RUNTIME_DIR` mount is backed by `/run` and disappears when that runtime
-directory is cleaned up at session end.
+`$XDG_STATE_HOME` must be absolute and defaults to `~/.local/state`. Only the sandbox's `XDG_RUNTIME_DIR` mount is backed by `/run` and disappears when that runtime directory is cleaned up at session end.
 
-Policies may not overlap the sandbox state directory or its runtime directory;
-this prevents private-home and overlay data from being exposed back into the
-sandbox.
+Policies may not overlap the sandbox state directory or its runtime directory; this prevents private-home and overlay data from being exposed back into the sandbox.
 
 The optional configuration file is specified via:
 
@@ -147,8 +162,7 @@ When unset, the default path is:
 ${XDG_CONFIG_HOME:-~/.config}/simple-sandbox.json
 ```
 
-The default configuration file is silently ignored when missing. A path set
-explicitly through `SIMPLE_SANDBOX_CONFIG` must exist.
+The default configuration file is silently ignored when missing. A path set explicitly through `SIMPLE_SANDBOX_CONFIG` must exist.
 
 ---
 
@@ -162,6 +176,8 @@ If present, the JSON document may contain:
 - `unset`
 
 No other top-level keys are accepted.
+
+Configuration is read **at sandbox creation**. While a sandbox is alive, editing or replacing the configuration file has no effect on its policies, its environment, or jobs attached later — stop the sandbox first to pick up changes.
 
 Example:
 
@@ -204,9 +220,7 @@ Policies targeting `/` are rejected.
 
 Missing filesystem paths are skipped.
 
-Policies cannot target `$HOME` itself: the real home is always hidden. Use a
-descendant path such as `~/.cache/my-tool` to make that specific host path
-available.
+Policies cannot target `$HOME` itself: the real home is always hidden. Use a descendant path such as `~/.cache/my-tool` to make that specific host path available.
 
 If a `${VAR}` reference expands an unset environment variable, the corresponding policy is skipped and a warning is written to standard error.
 
@@ -231,7 +245,7 @@ The broader directory remains hidden while the `uv` subdirectory is explicitly e
 
 ### `unset`
 
-Removes selected environment variables via `--unsetenv`.
+Removes selected environment variables from the sandbox environment.
 
 Each name must match:
 
@@ -239,12 +253,22 @@ Each name must match:
 ^[A-Za-z_][A-Za-z0-9_]*$
 ```
 
+### `SIMPLE_SANDBOX_IDLE_GRACE`
+
+Idle time, in whole seconds, that an empty sandbox waits before closing itself (default `60`). Set it to `0` for CI-style "close immediately when idle" behavior.
+
+---
+
 ## Limitations
 
-- **The host filesystem is readable by default.** Read-only mounts restrict filesystem writes, not access to readable paths. Use explicit `hide` policies for paths that must not be visible.
+- **The host filesystem is readable by default.** Read-only mounts restrict filesystem writes, not access to readable paths. Use explicit `hide` policies for paths that must not be visible. Beware: `hide` policies covering the Python installation or `bwrap` can make the supervisor unstartable.
 - **Host UNIX sockets may remain accessible.** A read-only mount does not prevent connecting to a visible UNIX-domain socket when permissions allow it. For example, access to a host Docker socket may grant control over the Docker daemon. Hide sensitive socket paths explicitly; the wrapper does not discover or block them automatically.
+- **Policies are explicit.** Paths remain readable unless hidden by policy.
 - **The host network is shared.** No network namespace isolation is performed.
 - **No syscall filtering.** No seccomp or similar syscall restrictions are applied.
-- **The initial `realpath` invocation is not verified.** Tool resolution calls `realpath` through `PATH` before its own path has been canonicalized and checked. Subsequent absolute-path checks do not establish trust in that first invocation. Do not treat launcher path checks as a complete defense against an untrusted `PATH`.
-- **The caller's terminal session is shared.** The wrapper does not pass `--new-session` to Bubblewrap. Depending on kernel and terminal settings, terminal-related operations such as `TIOCSTI` may remain possible; this behavior has not been verified across supported environments.
+- **`bwrap` is located through `PATH`.** The launcher resolves `bwrap` via `PATH`, then canonicalizes and checks it (workdir-residency, setuid). It cannot distinguish an intended system `bwrap` from any other PATH-resident build outside the working directory; the pinned interpreter is trusted, `bwrap` itself is part of the trust anchor. Do not treat launcher path checks as a complete defense against an untrusted `PATH`.
+- **Pipe-mode attaches hand the job the client's terminal fds.** The supervisor and the daemon itself run in their own session (`setsid`), and pty-mode jobs get a fresh sandbox pty as controlling terminal; but a pipe-mode job inherits the client's stdin/stdout/stderr descriptors verbatim. Depending on kernel settings, terminal-related ioctls such as `TIOCSTI` (where permitted) may remain reachable through them.
 - **Sandbox state is persistent per workdir.** Private-home and overlay state live under `$XDG_STATE_HOME`; only the sandbox `XDG_RUNTIME_DIR` is session-scoped.
+- **A working directory under `/tmp` is not supported.** The sandbox mounts a fresh tmpfs over `/tmp`, which shadows such a workdir (pre-existing behavior, tested around).
+- **Attached jobs run in the sandbox working directory** with the creator's environment snapshot; the attaching client's cwd and environment intentionally do not leak into the job, and relative paths in the command resolve inside the sandbox, not in the client's host directory.
+- **A supervisor crash is a sandbox crash.** All jobs in it die (this is the PID namespace behaving as designed, not a recovery hook).
