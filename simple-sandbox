@@ -1,500 +1,1126 @@
-#!/bin/bash
-# Fixed interpreter path: bash itself is part of the pre-sandbox trust chain,
-# and `#!/usr/bin/env bash` would resolve it through an untrusted PATH.
+#!/usr/bin/python3
+# Fixed interpreter path: the shebang interpreter is part of the pre-sandbox
+# trust chain. `#!/usr/bin/env python3` would resolve through an attacker-
+# influenced PATH, and a workdir-resident python3 would execute this file
+# under a hostile interpreter. The kernel execs /usr/bin/python3 directly.
 
-set -euo pipefail
-umask 077
+"""simple-sandbox: a thin, hardened bubblewrap wrapper.
 
-die() {
-    printf 'error: %s\n' "$*" >&2
-    exit 1
-}
+Roles (single file, selected by argv):
+  * launcher    -- validates the environment, resolves tools, computes bwrap
+                   mounts, creates or reuses the per-workdir sandbox daemon;
+  * supervisor  -- runs INSIDE the sandbox as its long-lived main process;
+                   accepts jobs over a unix socket and exits once the last job
+                   finished and an idle grace expired;
+  * client      -- the attach path: submits one command to the supervisor,
+                   wires stdio (pty or passed fds), exits with the job status.
 
-(($# > 0)) ||
-    die "no command specified"
+The supervisor and client sources live in SS_PAYLOAD below and run via
+`python3 -c`: the sandbox may not be able to read THIS file (HOME is replaced
+by the private home inside the sandbox), and one shared constant keeps the
+two protocol endpoints from drifting apart.
+"""
 
-[[ -n "${HOME:-}" ]] ||
-    die "HOME is not set"
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import stat as statmod
+import subprocess
+import sys
+import time
 
-# The writable working directory must be known before tools can be resolved:
-# a tool located inside it would be attacker-visible before the sandbox
-# starts. Resolve the toolchain immediately, before any XDG_RUNTIME_DIR
-# handling or state-path computation.
-workdir="$(pwd -P)"
+# --------------------------------------------------------------------------
+# Embedded payload: supervisor + client + ping roles (executed via -c).
+# --------------------------------------------------------------------------
+SS_PAYLOAD = r'''
+import array
+import base64
+import fcntl
+import json
+import os
+import pty
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+import time
+import tty
 
-# The filesystem root cannot be made writable (it is always bound read-only
-# into the sandbox), so it is not supported as a working directory.
-[[ "$workdir" != "/" ]] ||
-    die "the filesystem root cannot be made writable and is not supported as a working directory"
+PROTOCOL_VERSION = 1
 
-# Make ${PWD} in path policies refer to the physical invocation directory.
-export PWD="$workdir"
 
-# Resolve every tool the wrapper runs before exec'ing bwrap to a canonical
-# absolute path and refuse tools located inside the writable working
-# directory. All later invocations use the resolved paths, never the PATH.
-declare -A tools
+def send_json(sock, obj):
+    try:
+        sock.sendall((json.dumps(obj) + "\n").encode())
+    except OSError:
+        pass
 
-resolve_tool() {
-    local tool="$1"
-    local path
 
-    path="$(command -v "$tool")" ||
-        die "$tool is not installed"
+def encode_argv(argv):
+    return [base64.b64encode(os.fsencode(a)).decode() for a in argv]
 
-    # realpath is resolved by this very loop; use the plain command here.
-    path="$(realpath "$path")" ||
-        die "cannot resolve $tool: $path"
 
-    case "$path" in
-        "$workdir"|"$workdir"/*)
-            die "refusing to use $tool from the working directory: $path"
-            ;;
-    esac
+def decode_argv(items):
+    return [os.fsdecode(base64.b64decode(s)) for s in items]
 
-    tools["$tool"]="$path"
-}
 
-# bash is part of the pre-sandbox trust chain: the fixed #!/bin/bash shebang
-# covers the normal launch path, but if the script is ever invoked via
-# `bash ./simple-sandbox`, a workdir-resident bash must be refused too.
-for tool in \
-    bash \
-    bwrap \
-    envsubst \
-    flock \
-    jq \
-    realpath \
-    sha256sum \
-    grep \
-    cut \
-    sort \
-    mkdir \
-    chmod \
-    stat
-do
-    resolve_tool "$tool"
-done
+def recv_with_fds(sock, bufsize=65536):
+    """recv() plus any SCM_RIGHTS descriptors that arrive with it."""
+    int_size = array.array("i").itemsize
+    data, ancdata, _flags, _addr = sock.recvmsg(
+        bufsize, socket.CMSG_SPACE(3 * int_size))
+    fds = []
+    for level, typ, payload in ancdata:
+        if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+            arr = array.array("i")
+            arr.frombytes(payload[:len(payload) - len(payload) % int_size])
+            fds.extend(arr.tolist())
+    return data, fds
 
-# A setuid bwrap would escalate privileges outside the sandbox contract;
-# the resolver must have refused a workdir-resident binary already, and an
-# installed setuid binary is refused here.
-[[ ! -u "${tools[bwrap]}" ]] ||
-    die "refusing setuid bubblewrap: ${tools[bwrap]}"
 
-# XDG_RUNTIME_DIR must be set to an existing, writable directory. These
-# checks use only bash builtins, so they can run before any resolved tool.
-[[ -n "${XDG_RUNTIME_DIR:-}" ]] ||
-    die "XDG_RUNTIME_DIR is not set"
+class LineBuf:
+    """Line buffering for newline-delimited JSON on a stream socket."""
 
-[[ -d "$XDG_RUNTIME_DIR" ]] ||
-    die "XDG_RUNTIME_DIR does not exist: $XDG_RUNTIME_DIR"
+    def __init__(self):
+        self.buf = b""
 
-[[ -w "$XDG_RUNTIME_DIR" ]] ||
-    die "XDG_RUNTIME_DIR is not writable: $XDG_RUNTIME_DIR"
+    def feed(self, chunk):
+        self.buf += chunk
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            yield line
 
-# The directory must not be a symlink (a link could point outside the
-# intended runtime root) and must be owned by the current user with no
-# group/other write bits: a writable XDG_RUNTIME_DIR is a privilege
-# boundary, and a shared one would let other users influence the sandbox.
-[[ ! -L "$XDG_RUNTIME_DIR" ]] ||
-    die "XDG_RUNTIME_DIR must not be a symlink"
-[[ -O "$XDG_RUNTIME_DIR" ]] ||
-    die "XDG_RUNTIME_DIR is not owned by the current user"
-runtime_mode="$("${tools[stat]}" -c %a "$XDG_RUNTIME_DIR")" ||
-    die "cannot stat XDG_RUNTIME_DIR"
-(( (8#$runtime_mode & 8#022) == 0 )) ||
-    die "XDG_RUNTIME_DIR must not be group or world writable"
 
-home_root="$("${tools[realpath]}" "$HOME")" ||
-    die "cannot resolve HOME: $HOME"
+def peer_allowed(sock):
+    """Only the same uid may talk to the supervisor. The socket already
+    lives in a 0700 directory; this is defense in depth."""
+    try:
+        creds = sock.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("III"))
+        _pid, uid, _gid = struct.unpack("III", creds)
+        return uid == os.getuid()
+    except OSError:
+        return False
 
-# A HOME pointing at the filesystem root cannot be hidden behind a private
-# mount: binding over "/" would re-expose the whole host as the sandbox root.
-[[ "$home_root" != "/" ]] ||
-    die "a HOME pointing at the filesystem root cannot be sandboxed behind a private mount"
-runtime_root="$("${tools[realpath]}" "$XDG_RUNTIME_DIR")" ||
-    die "cannot resolve XDG_RUNTIME_DIR: $XDG_RUNTIME_DIR"
-state_home="${XDG_STATE_HOME:-$home_root/.local/state}"
-[[ "$state_home" == /* ]] ||
-    die "XDG_STATE_HOME must be an absolute path"
-state_base="$("${tools[realpath]}" -m -- "$state_home")" ||
-    die "cannot resolve XDG_STATE_HOME"
-[[ "$state_base" != "/" ]] ||
-    die "XDG_STATE_HOME must not be the filesystem root"
-case "$state_base" in
-    "$workdir"|"$workdir"/*)
-        die "XDG_STATE_HOME must not be inside the working directory"
-        ;;
-esac
 
-sandbox_id="$(
-    printf '%s' "$workdir" |
-        "${tools[sha256sum]}" |
-        "${tools[cut]}" -d' ' -f1
-)"
+def parse_options(argv, names):
+    """Minimal `--name value` parser; returns (values, rest)."""
+    values, rest = {}, []
+    i = 0
+    while i < len(argv):
+        if argv[i] in names and i + 1 < len(argv):
+            values[argv[i]] = argv[i + 1]
+            i += 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    return values, rest
 
-state_sandbox_root="$state_base/simple-sandbox/$sandbox_id"
-runtime_sandbox_root="$runtime_root/simple-sandbox/$sandbox_id"
-# Per-workdir private writable home used to hide the real one.  It belongs in
-# XDG_STATE_HOME: package caches and tool state must not consume /run tmpfs.
-private_home="$state_sandbox_root/home"
-sandbox_runtime="$runtime_sandbox_root/runtime"
-overlays_root="$state_sandbox_root/overlays"
-lock_file="$state_sandbox_root/lock"
 
-for path in \
-    "$state_base/simple-sandbox" \
-    "$state_sandbox_root" \
-    "$runtime_root/simple-sandbox" \
-    "$runtime_sandbox_root"
-do
-    [[ ! -L "$path" ]] ||
-        die "refusing symlink: $path"
-done
+def set_winsize_target(fd, rows, cols):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
 
-"${tools[mkdir]}" -p \
-    "$private_home" \
-    "$sandbox_runtime" \
-    "$overlays_root"
 
-"${tools[chmod]}" 700 \
-    "$state_base/simple-sandbox" \
-    "$state_sandbox_root" \
-    "$private_home" \
-    "$runtime_root/simple-sandbox" \
-    "$runtime_sandbox_root" \
-    "$sandbox_runtime" \
-    "$overlays_root"
+# --------------------------- supervisor role ------------------------------
 
-if [[ -n "${SIMPLE_SANDBOX_CONFIG:-}" ]]; then
-    config_file="$("${tools[realpath]}" -m -- "$SIMPLE_SANDBOX_CONFIG")" ||
-        die "cannot resolve SIMPLE_SANDBOX_CONFIG: $SIMPLE_SANDBOX_CONFIG"
+def supervisor_main(argv):
+    values, _rest = parse_options(argv, {"--socket", "--idle"})
+    sock_path = values["--socket"]
+    idle = float(values["--idle"])
+    os.umask(0o077)
+    runtime_dir = os.path.dirname(sock_path)
+    pid_path = os.path.join(runtime_dir, "pid")
 
-    [[ -f "$config_file" ]] ||
-        die "configuration file does not exist: $config_file"
-else
-    config_file="${XDG_CONFIG_HOME:-$HOME/.config}/simple-sandbox.json"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    listener.bind(sock_path)
+    os.chmod(sock_path, 0o600)
+    listener.listen(128)
+    # The launcher (host-namespace viewer) records the kill target in "pid";
+    # the supervisor can only see its own inner NSpid, which is useless there.
 
-    [[ -f "$config_file" ]] ||
-        config_file=""
-fi
+    jobs = {}     # pid -> job
+    hellos = {}   # nonce -> pending pty hello
+    conns = {}    # fd -> conn dict; a conn owns either a socket object or a
+                  # raw fd (the pty master), never both.
 
-policy_paths=()
-policy_actions=()
-unset_vars=()
+    def close_conn(conn):
+        conns.pop(conn["fd"], None)
+        if conn.get("sock") is not None:
+            conn["sock"].close()
+        else:
+            try:
+                os.close(conn["fd"])
+            except OSError:
+                pass
 
-if [[ -n "$config_file" ]]; then
-    "${tools[jq]}" -e '
-        type == "object"
-        and ((keys - ["paths", "unset"]) | length == 0)
+    def close_raw(fd):
+        if fd is None:
+            return
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
-        and ((.paths // {}) | type == "object")
-        and all(
-            ((.paths // {}) | keys[]);
-            length > 0
-            and (contains("\n") | not)
-            and (contains("\u0000") | not)
-        )
-        and all(
-            (.paths // {})[];
-            IN("hide", "readonly", "expose", "overlay")
-        )
+    def terminal_loss(job):
+        # The client's data/ctrl channel died: close the pty pair so the job
+        # sees HUP/EIO. The ctrl conn is dropped by the caller separately.
+        for key in ("data", "master"):
+            fd = job.get(key)
+            if fd is None:
+                continue
+            job[key] = None
+            conn = conns.get(fd)
+            if conn is not None:
+                close_conn(conn)
+            else:
+                close_raw(fd)
 
-        and ((.unset // []) | type == "array")
-        and all(
-            (.unset // [])[];
-            type == "string"
-            and test("^[A-Za-z_][A-Za-z0-9_]*$")
-        )
-    ' "$config_file" >/dev/null ||
-        die "invalid configuration: $config_file"
+    def finish_job(pid, status):
+        job = jobs.pop(pid, None)
+        if job is None:
+            return
+        if os.WIFSIGNALED(status):
+            code = 128 + os.WTERMSIG(status)
+        else:
+            code = os.WEXITSTATUS(status)
+        for key in ("ctrl", "data", "master"):
+            fd = job.get(key)
+            if fd is None:
+                continue
+            job[key] = None
+            conn = conns.get(fd)
+            if conn is not None:
+                if key == "ctrl" and conn.get("sock") is not None:
+                    send_json(conn["sock"], {"t": "exit", "code": code})
+                close_conn(conn)
+            else:
+                close_raw(fd)
 
-    # Extract (path, action) pairs while preserving JSON object order.
-    # NUL delimiters preserve spaces and tabs in paths.
-    while IFS= read -r -d '' path && IFS= read -r -d '' action; do
-        policy_paths+=("$path")
-        policy_actions+=("$action")
-    done < <(
-        "${tools[jq]}" -j '
-            (.paths // {})
-            | to_entries[]
-            | (.key + "\u0000" + .value + "\u0000")
-        ' "$config_file"
-    )
+    def spawn_job(hello, ctrl_fd=None, data_fd=None, stdio_fds=None):
+        argv = decode_argv(hello.get("argv", []))
+        if not argv:
+            return
+        use_pty = hello.get("mode") == "pty"
+        master = slave = None
+        if use_pty:
+            master, slave = pty.openpty()
+            ws = hello.get("winsize")
+            if ws and len(ws) == 2:
+                set_winsize_target(master, ws[0], ws[1])
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setsid()
+                if use_pty:
+                    os.dup2(slave, 0)
+                    os.dup2(slave, 1)
+                    os.dup2(slave, 2)
+                    try:
+                        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                    except OSError:
+                        pass
+                else:
+                    for idx, fd in enumerate(stdio_fds or []):
+                        if fd != idx:
+                            os.dup2(fd, idx)
+                os.closerange(3, 4096)
+                os.execvpe(argv[0], argv, os.environ)
+            except OSError:
+                pass
+            os._exit(127)
+        # Parent side.
+        close_raw(slave)
+        for fd in (stdio_fds or []):
+            close_raw(fd)
+        job = {"pid": pid, "ctrl": ctrl_fd, "data": data_fd, "master": master}
+        jobs[pid] = job
+        if ctrl_fd is not None and ctrl_fd in conns:
+            conns[ctrl_fd]["job"] = job
+        if data_fd is not None and data_fd in conns:
+            conns[data_fd]["job"] = job
+        if master is not None:
+            conns[master] = {"fd": master, "kind": "master", "sock": None,
+                             "lines": None, "job": job}
 
-    mapfile -t unset_vars < <(
-        "${tools[jq]}" -r '.unset // [] | .[]' "$config_file"
-    )
-fi
+    def detach_conn(conn):
+        kind = conn["kind"]
+        job = conn.get("job")
+        if kind == "hello" and conn.get("nonce") in hellos:
+            hellos.pop(conn["nonce"], None)
+        elif kind == "ctrl" and job is not None:
+            job["ctrl"] = None
+            # Pipe-mode jobs survive their client (stdio fds were dup'ed into
+            # the child at fork); pty-mode jobs lose their terminal.
+            if job.get("master") is not None:
+                terminal_loss(job)
+        elif kind in ("data", "master") and job is not None:
+            job["data"] = None
+            job["master"] = None
+            terminal_loss(job)
+        close_conn(conn)
 
-# Persistent overlay support is required only when an overlay policy exists.
-for action in "${policy_actions[@]}"; do
-    [[ "$action" == overlay ]] || continue
+    def handle_bind(conn, msg):
+        pending = hellos.pop(msg.get("nonce"), None)
+        if pending is None:
+            detach_conn(conn)
+            return
+        ctrl_conn = pending["ctrl"]
+        if ctrl_conn["fd"] not in conns:  # ctrl died while we waited
+            detach_conn(conn)
+            return
+        # From now on this channel carries RAW terminal bytes, not JSON.
+        conn["kind"] = "data"
+        spawn_job(pending["hello"], ctrl_fd=ctrl_conn["fd"], data_fd=conn["fd"])
 
-    bwrap_help="$("${tools[bwrap]}" --help)" ||
-        die "failed to query bubblewrap capabilities"
+    def handle_hello(conn, msg):
+        version = msg.get("v")
+        mode = msg.get("mode")
+        if version != PROTOCOL_VERSION or mode not in ("pty", "pipes"):
+            detach_conn(conn)
+            return
+        conn["kind"] = "ctrl"
+        send_json(conn["sock"], {"t": "ok"})
+        if mode == "pipes":
+            fds = conn.pop("fds", [])
+            spawn_job(msg, ctrl_fd=conn["fd"], stdio_fds=fds)
+            return
+        nonce = msg.get("nonce")
+        if nonce is None or nonce in hellos:
+            detach_conn(conn)
+            return
+        hellos[nonce] = {"hello": msg, "ctrl": conn,
+                         "deadline": time.monotonic() + 10}
+        conn["nonce"] = nonce
 
-    "${tools[grep]}" -q -- '--overlay-src' <<< "$bwrap_help" ||
-        die "installed bubblewrap does not support persistent overlays"
+    def handle_line(conn, line):
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            detach_conn(conn)
+            return
+        kind = msg.get("t")
+        if kind == "ping":
+            send_json(conn["sock"], {"t": "pong", "v": PROTOCOL_VERSION})
+            close_conn(conn)
+            return
+        if kind == "hello":
+            handle_hello(conn, msg)
+            return
+        if kind == "bind" and conn["kind"] == "hello":
+            handle_bind(conn, msg)
+            return
+        if kind == "winsize" and conn["kind"] == "ctrl":
+            job = conn.get("job")
+            if job is not None and job.get("master") is not None \
+                    and msg.get("rows"):
+                set_winsize_target(job["master"], msg["rows"],
+                                   msg.get("cols", 0))
+            return
+        # Unknown protocol traffic: drop the connection.
+        if conn["kind"] in ("hello", "ctrl"):
+            detach_conn(conn)
 
-    break
-done
+    def on_readable(conn):
+        sock = conn.get("sock")
+        if conn["kind"] == "data":
+            # Raw client stdin -> pty master. No framing on this channel.
+            try:
+                chunk = sock.recv(65536)
+            except OSError:
+                chunk = b""
+            if chunk == b"":
+                detach_conn(conn)
+                return
+            job = conn.get("job")
+            if job is not None and job.get("master") is not None:
+                try:
+                    os.write(job["master"], chunk)
+                except OSError:
+                    detach_conn(conn)
+            return
+        if sock is not None:
+            try:
+                if conn["kind"] == "hello":
+                    chunk, fds = recv_with_fds(sock)
+                    if fds:
+                        conn["fds"] = (conn.get("fds") or []) + fds
+                else:
+                    chunk = sock.recv(65536)
+            except OSError:
+                detach_conn(conn)
+                return
+            if chunk == b"":
+                detach_conn(conn)
+                return
+            for line in conn["lines"].feed(chunk):
+                if conn["fd"] in conns:
+                    handle_line(conn, line)
+            return
+        # Raw pty master traffic -> the client's data channel.
+        try:
+            chunk = os.read(conn["fd"], 65536)
+        except OSError:
+            chunk = b""
+        job = conn.get("job")
+        if not chunk:
+            # No slave left open: the job is about to exit; keep ctrl conn to
+            # deliver its status via finish_job.
+            if job is not None:
+                job["master"] = None
+                conns.pop(conn["fd"], None)
+                close_raw(conn["fd"])
+            return
+        if job is not None and job.get("data") is not None:
+            data_conn = conns.get(job["data"])
+            if data_conn is not None and data_conn.get("sock") is not None:
+                try:
+                    data_conn["sock"].sendall(chunk)
+                except OSError:
+                    terminal_loss(job)
 
-resolve_policy_path() {
-    local path="$1"
-    local variable
-    local parent
-    local name
-    local canonical_path
-    local protected_path
+    def on_signal(signum, frame):
+        raise SystemExit(0)
 
-    while IFS= read -r variable; do
-        if [[ ! -v "$variable" ]]; then
-            printf 'warning: skipping path policy: %s is not set\n' \
-                "$variable" >&2
-            return 2
-        fi
-    done < <("${tools[envsubst]}" --variables "$path")
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
 
-    path="$(printf '%s\n' "$path" | "${tools[envsubst]}")"
+    idle_deadline = None
+    try:
+        while True:
+            while True:  # reap
+                try:
+                    pid, status = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if pid == 0:
+                    break
+                finish_job(pid, status)
 
-    # shellcheck disable=SC2088  # "~/" is a literal relative-prefix to resolve against $HOME; expansion would break the match
-    case "$path" in
-        "~")
-            path="$HOME"
-            ;;
-        "~/"*)
-            path="$HOME/${path:2}"
-            ;;
-    esac
+            now = time.monotonic()
+            for nonce in list(hellos):
+                if hellos[nonce]["deadline"] <= now:
+                    ctrl = hellos.pop(nonce)["ctrl"]
+                    if ctrl["fd"] in conns:
+                        close_conn(ctrl)
 
-    if [[ "$path" != /* ]]; then
-        path="$workdir/$path"
-    fi
+            active = bool(jobs or hellos or any(
+                c["kind"] in ("hello", "data") for c in conns.values()))
+            if active:
+                idle_deadline = None
+            elif idle_deadline is None:
+                idle_deadline = now + idle
 
-    # First normalize lexical components without following symlinks.
-    path="$("${tools[realpath]}" -m -s -- "$path")" ||
-        die "cannot resolve policy path: $path"
+            rlist = [listener]
+            for conn in conns.values():
+                rlist.append(conn["sock"]
+                             if conn.get("sock") is not None else conn["fd"])
+            timeout = 1.0
+            if idle_deadline is not None:
+                timeout = max(0.05, min(timeout, idle_deadline - now))
+            ready, _w, _x = select.select(rlist, [], [], timeout)
 
-    [[ "$path" != "/" ]] ||
-        die "refusing to apply a path policy to the filesystem root"
+            for source in ready:
+                if source is listener:
+                    try:
+                        csock, _addr = listener.accept()
+                    except OSError:
+                        continue
+                    if not peer_allowed(csock):
+                        csock.close()
+                        continue
+                    fd = csock.fileno()
+                    conns[fd] = {"fd": fd, "kind": "hello", "sock": csock,
+                                 "lines": LineBuf()}
+                    continue
+                fd = source if isinstance(source, int) else source.fileno()
+                conn = conns.get(fd)
+                if conn is not None:
+                    on_readable(conn)
 
-    # The private home is the default-deny boundary.  A policy targeting the
-    # home root itself would bind the real home back into the sandbox; allow
-    # only explicitly selected descendants.
-    [[ "$path" != "$home_root" ]] ||
-        die "refusing to apply a path policy to HOME itself"
+            if idle_deadline is not None and now >= idle_deadline \
+                    and not (jobs or hellos):
+                break
+    finally:
+        for conn in list(conns.values()):
+            try:
+                close_conn(conn)
+            except OSError:
+                pass
+        for leftover in (sock_path, pid_path):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
 
-    # Resolve symlinks in parent components, but preserve the final component
-    # as the mount destination. Thus /var/run/socket becomes /run/socket,
-    # while a final-component symlink remains the named policy target.
-    parent="${path%/*}"
-    name="${path##*/}"
 
-    [[ -n "$parent" ]] ||
-        parent="/"
+# ------------------------------ client role -------------------------------
 
-    parent="$("${tools[realpath]}" -m -- "$parent")" ||
-        die "cannot resolve policy parent: $parent"
-    path="${parent%/}/$name"
+def connect_supervisor(sock_path, attempts=1, delay=0.1):
+    last_err = None
+    for _ in range(max(1, attempts)):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # No socket timeout: the client blocks in recv() for the WHOLE job
+        # duration (which may be hours). Stuck-connect protection comes from
+        # the attempts loop; AF_UNIX connect is local and near-instant.
+        try:
+            sock.connect(sock_path)
+            return sock
+        except OSError as err:
+            last_err = err
+            sock.close()
+            time.sleep(delay)
+    sys.stderr.write("error: supervisor not reachable: %s\n" % last_err)
+    sys.exit(75)
 
-    # The sandbox state contains the private home and writable overlay data.
-    # Do not let any policy reveal it, whether it names the state itself, a
-    # child, or an ancestor that would contain it. Check the fully resolved
-    # form as well so a final-component symlink cannot bypass this boundary.
-    canonical_path="$("${tools[realpath]}" -m -- "$path")" ||
-        die "cannot resolve policy path: $path"
-    for protected_path in "$state_sandbox_root" "$runtime_sandbox_root"; do
-        case "$path" in
-            "$protected_path"|"$protected_path"/*)
-                die "refusing a path policy that overlaps sandbox state: $path"
-                ;;
-        esac
-        case "$protected_path" in
-            "$path"/*)
-                die "refusing a path policy that overlaps sandbox state: $path"
-                ;;
-        esac
-        case "$canonical_path" in
-            "$protected_path"|"$protected_path"/*)
-                die "refusing a path policy that overlaps sandbox state: $path"
-                ;;
-        esac
-        case "$protected_path" in
-            "$canonical_path"/*)
-                die "refusing a path policy that overlaps sandbox state: $path"
-                ;;
-        esac
-    done
 
-    printf '%s\n' "$path"
-}
+def wait_for_line(sock, lines, want):
+    while True:
+        try:
+            chunk = sock.recv(65536)
+        except OSError:
+            chunk = b""
+        if chunk == b"":
+            sys.stderr.write("error: supervisor connection closed\n")
+            sys.exit(1)
+        for line in lines.feed(chunk):
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("t") == want:
+                return msg
 
-bwrap_args=(
-    --die-with-parent
-    --unshare-all
-    --share-net
-    --ro-bind / /
-    --proc /proc
-    --dev /dev
-)
 
-# The private home is bound BEFORE any workdir or policy mount so that later
-# mount DESTINATIONS under ${home_root} resolve inside the private home, not
-# the real one (bwrap resolves mount sources in the host namespace,
-# destinations in the new one).
-bwrap_args+=(
-    --bind "$private_home" "$home_root"
-)
+def client_main(argv):
+    values, rest = parse_options(argv, {"--socket"})
+    sock_path = values["--socket"]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    if not rest:
+        sys.stderr.write("error: no command specified\n")
+        sys.exit(1)
 
-# The working directory is always writable by design (writes land in the real
-# project); when workdir is inside the home, its destination resolves inside
-# the private home. When workdir EQUALS home_root, no extra bind is added (the
-# private home already provides the writable cwd and the real home must not be
-# re-exposed read-write).
-if [[ "$workdir" != "$home_root" ]]; then
-    bwrap_args+=(
-        --bind "$workdir" "$workdir"
-    )
-fi
+    ctrl = connect_supervisor(sock_path, attempts=20)
+    lines = LineBuf()
 
-bwrap_args+=(
-    --tmpfs /tmp
-    --bind "$sandbox_runtime" "$runtime_root"
-)
+    if sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty():
+        client_pty(ctrl, lines, sock_path, rest)
+        return
 
-apply_path_policies() {
-    local -a resolved_paths=()
-    local -a resolved_actions=()
-    local -A seen_actions=()
-    local -a sorted_indices=()
-    local -i i
-    local idx
-    local path
-    local action
-    local status
-    local overlay_id
-    local overlay_root
-    local overlay_upper
-    local overlay_work
+    # pipes mode: the job gets our real stdio; no proxying involved.
+    hello = {"t": "hello", "v": PROTOCOL_VERSION, "mode": "pipes",
+             "argv": encode_argv(rest)}
+    ctrl.sendmsg([json.dumps(hello).encode() + b"\n"],
+                 [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                   array.array("i", [0, 1, 2]))])
+    msg = wait_for_line(ctrl, lines, "exit")
+    sys.exit(int(msg.get("code", 1)))
 
-    for ((i = 0; i < ${#policy_paths[@]}; i++)); do
-        if path="$(resolve_policy_path "${policy_paths[i]}")"; then
-            :
-        else
-            status=$?
-            # An unset ${VAR} is the one intentionally skippable policy
-            # resolution failure.  All validation errors must abort startup.
-            [[ "$status" -eq 2 ]] && continue
-            return "$status"
-        fi
 
-        if [[ -z "$path" ]]; then
+def current_winsize(fd):
+    try:
+        rows, cols = struct.unpack(
+            "HHHH", fcntl.ioctl(fd, termios.TIOCSWINSZ, b"\x00" * 8))[:2]
+        return max(rows, 1), max(cols, 1)
+    except OSError:
+        return 24, 80
+
+
+def client_pty(ctrl, lines, sock_path, rest):
+    nonce = os.urandom(8).hex()
+    rows, cols = current_winsize(sys.stdout.fileno())
+    send_json(ctrl, {"t": "hello", "v": PROTOCOL_VERSION, "mode": "pty",
+                     "nonce": nonce, "argv": encode_argv(rest),
+                     "winsize": [rows, cols]})
+    wait_for_line(ctrl, lines, "ok")
+    data = connect_supervisor(sock_path)
+    send_json(data, {"t": "bind", "nonce": nonce})
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    saved = termios.tcgetattr(stdin_fd)
+    sigwinch = []
+    signal.signal(signal.SIGWINCH, lambda *_a: sigwinch.append(True))
+    stdin_open = True
+    data_open = True
+    code = 1
+    try:
+        tty.setraw(stdin_fd)
+        while True:
+            rlist = [ctrl]
+            if data_open:
+                rlist.append(data)
+            if stdin_open:
+                rlist.append(stdin_fd)
+            ready, _w, _x = select.select(rlist, [], [], 0.2)
+            if sigwinch:
+                del sigwinch[:]
+                r, c = current_winsize(stdout_fd)
+                send_json(ctrl, {"t": "winsize", "rows": r, "cols": c})
+            if stdin_fd in ready:
+                try:
+                    chunk = os.read(stdin_fd, 65536)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    stdin_open = False
+                else:
+                    try:
+                        data.sendall(chunk)
+                    except OSError:
+                        stdin_open = False
+            if data in ready:
+                try:
+                    chunk = data.recv(65536)
+                except OSError:
+                    chunk = b""
+                if chunk == b"":
+                    data_open = False
+                    try:
+                        data.close()
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        os.write(stdout_fd, chunk)
+                    except OSError:
+                        pass
+            if ctrl in ready:
+                try:
+                    chunk = ctrl.recv(65536)
+                except OSError:
+                    chunk = b""
+                if chunk == b"":
+                    # Supervisor vanished; report non-zero unless the job
+                    # status was already received.
+                    break
+                for line in lines.feed(chunk):
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if msg.get("t") == "exit":
+                        code = int(msg.get("code", 1))
+                        if data_open:
+                            drain_socket(data, stdout_fd)
+                        termios.tcsetattr(stdin_fd, termios.TCSADRAIN,
+                                          saved)
+                        sys.exit(code)
+    finally:
+        termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved)
+    sys.exit(code)
+
+
+def drain_socket(sock, out_fd):
+    try:
+        while True:
+            ready, _w, _x = select.select([sock], [], [], 0.1)
+            if not ready:
+                return
+            try:
+                chunk = sock.recv(65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            try:
+                os.write(out_fd, chunk)
+            except OSError:
+                return
+    except (OSError, ValueError):
+        return
+
+
+def ping_main(argv):
+    values, _rest = parse_options(argv, {"--socket"})
+    sock_path = values["--socket"]
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(3.0)
+        sock.connect(sock_path)
+        send_json(sock, {"t": "ping"})
+        lines = LineBuf()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            chunk = sock.recv(4096)
+            if chunk == b"":
+                break
+            for line in lines.feed(chunk):
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("t") == "pong" \
+                        and msg.get("v") == PROTOCOL_VERSION:
+                    sock.close()
+                    sys.exit(0)
+    except OSError:
+        pass
+    sys.exit(1)
+
+
+_role = sys.argv[1] if len(sys.argv) > 1 else ""
+if _role == "--ss-supervisor":
+    supervisor_main(sys.argv[2:])
+elif _role == "--ss-client":
+    client_main(sys.argv[2:])
+elif _role == "--ss-ping":
+    ping_main(sys.argv[2:])
+else:
+    sys.stderr.write("error: unknown payload role\n")
+    sys.exit(2)
+'''
+
+# --------------------------------------------------------------------------
+# Launcher
+# --------------------------------------------------------------------------
+
+IDLE_GRACE_DEFAULT = "60"
+RESERVED_ROLES = ("--ss-supervisor", "--ss-client", "--ss-ping")
+
+VAR_RE = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Module-level runtime paths, filled by main() (used for error reporting).
+supervisor_log = None
+
+
+def die(message):
+    sys.stderr.write("error: %s\n" % message)
+    sys.exit(1)
+
+
+def canonical(path):
+    # realpath -m: resolve lexical and symlink components, tolerate missing.
+    return os.path.realpath(path, strict=False)
+
+
+def is_within(parent, candidate):
+    if parent == "/":
+        return True
+    return candidate == parent or candidate.startswith(parent + "/")
+
+
+def which(tool, workdir):
+    path = shutil.which(tool)
+    if path is None:
+        die("%s is not installed" % tool)
+    path = os.path.realpath(path)
+    if is_within(workdir, path):
+        die("refusing to use %s from the working directory: %s"
+            % (tool, path))
+    return path
+
+
+def load_config(path):
+    """Strict validation; returns (policies, unset_vars). Mirrors the
+    jsonschema-like jq guard of the 1.0.x bash implementation."""
+    try:
+        with open(path, "rb") as fh:
+            cfg = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        die("invalid configuration: %s" % path)
+    if not isinstance(cfg, dict) or set(cfg) - {"paths", "unset"}:
+        die("invalid configuration: %s" % path)
+
+    policies = []
+    paths = cfg.get("paths", {})
+    if not isinstance(paths, dict):
+        die("invalid configuration: %s" % path)
+    for key, action in paths.items():
+        if (not isinstance(key, str) or not key or "\n" in key or "\x00" in key
+                or action not in ("hide", "readonly", "expose", "overlay")):
+            die("invalid configuration: %s" % path)
+        policies.append((key, action))
+
+    unset_vars = cfg.get("unset", [])
+    if (not isinstance(unset_vars, list)
+            or any(not isinstance(v, str) or not NAME_RE.match(v)
+                   for v in unset_vars)):
+        die("invalid configuration: %s" % path)
+    return policies, unset_vars
+
+
+def idle_grace():
+    raw = os.environ.get("SIMPLE_SANDBOX_IDLE_GRACE", IDLE_GRACE_DEFAULT)
+    if not re.match(r"^\d+$", raw):
+        die("SIMPLE_SANDBOX_IDLE_GRACE must be a non-negative integer")
+    return raw
+
+
+def _children(pid):
+    try:
+        with open("/proc/%d/task/%d/children" % (pid, pid)) as fh:
+            return [int(p) for p in fh.read().split()]
+    except (OSError, ValueError):
+        return []
+
+
+def find_supervisor_pid(bwrap_pid):
+    # Process chain: outer bwrap -> in-namespace reaper -> supervisor.
+    # The pidfile must name the SUPERVISOR as seen from this namespace:
+    # killing the outer bwrap orphans the reaper and leaves the sandbox
+    # running (there is deliberately no --die-with-parent any more), while
+    # killing the supervisor tears the namespace down with all jobs.
+    for reaper in _children(bwrap_pid):
+        for kid in _children(reaper):
+            try:
+                with open("/proc/%d/cmdline" % kid, "rb") as fh:
+                    if b"--ss-supervisor" in fh.read():
+                        return kid
+            except OSError:
+                continue
+    # Best effort: without a target the documented kill fallback still hits
+    # bwrap; sandbox recovery then relies on the stale-socket path.
+    return bwrap_pid
+
+
+def run_payload(role, *extra):
+    return subprocess.run(
+        [sys.executable, "-I", "-S", "-c", SS_PAYLOAD, role] + list(extra),
+        stdin=subprocess.DEVNULL, capture_output=True)
+
+
+def die_supervisor_failed(rc):
+    tail = ""
+    try:
+        with open(supervisor_log, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 2000))
+            tail = fh.read().decode("utf-8", "replace").strip()
+    except OSError:
+        pass
+    where = " (exit %s)" % rc if rc is not None else " (timeout)"
+    die("supervisor failed to start%s%s"
+        % (where, ": " + tail if tail else ""))
+
+
+def main():
+    global supervisor_log
+    os.umask(0o077)
+
+    args = sys.argv[1:]
+    if not args:
+        die("no command specified")
+    if args[0] in RESERVED_ROLES:
+        die("reserved role marker: %s" % args[0])
+
+    home = os.environ.get("HOME")
+    if not home:
+        die("HOME is not set")
+
+    # The writable working directory must be known before any tool is
+    # resolved: a tool located inside it would be attacker-visible.
+    workdir = os.path.realpath(os.getcwd())
+    if workdir == "/":
+        die("the filesystem root cannot be made writable and is not "
+            "supported as a working directory")
+    os.environ["PWD"] = workdir
+
+    # The interpreter is part of the trust chain: refuse one that lives in
+    # the workdir (e.g. an explicit `python3 ./simple-sandbox` under a
+    # hostile PATH). The normal shebang path is fixed to /usr/bin/python3.
+    interpreter = os.path.realpath(sys.executable)
+    if is_within(workdir, interpreter):
+        die("refusing to use the interpreter from the working directory: %s"
+            % interpreter)
+
+    bwrap = which("bwrap", workdir)
+    if os.stat(bwrap).st_mode & statmod.S_ISUID:
+        die("refusing setuid bubblewrap: %s" % bwrap)
+
+    xrd = os.environ.get("XDG_RUNTIME_DIR")
+    if not xrd:
+        die("XDG_RUNTIME_DIR is not set")
+    if not os.path.isdir(xrd):
+        die("XDG_RUNTIME_DIR does not exist: %s" % xrd)
+    if not os.access(xrd, os.W_OK):
+        die("XDG_RUNTIME_DIR is not writable: %s" % xrd)
+    if os.path.islink(xrd):
+        die("XDG_RUNTIME_DIR must not be a symlink")
+    try:
+        xrd_stat = os.stat(xrd)
+    except OSError:
+        die("cannot stat XDG_RUNTIME_DIR")
+    if xrd_stat.st_uid != os.getuid():
+        die("XDG_RUNTIME_DIR is not owned by the current user")
+    if xrd_stat.st_mode & 0o022:
+        die("XDG_RUNTIME_DIR must not be group or world writable")
+
+    home_root = canonical(home)
+    if home_root == "/":
+        die("a HOME pointing at the filesystem root cannot be sandboxed "
+            "behind a private mount")
+    runtime_root = canonical(xrd)
+
+    state_home = os.environ.get("XDG_STATE_HOME") or (home + "/.local/state")
+    if not state_home.startswith("/"):
+        die("XDG_STATE_HOME must be an absolute path")
+    state_base = canonical(state_home)
+    if state_base == "/":
+        die("XDG_STATE_HOME must not be the filesystem root")
+    if is_within(workdir, state_base):
+        die("XDG_STATE_HOME must not be inside the working directory")
+
+    sandbox_id = hashlib.sha256(workdir.encode("utf-8")).hexdigest()
+    state_sandbox_root = state_base + "/simple-sandbox/" + sandbox_id
+    private_home = state_sandbox_root + "/home"
+    overlays_root = state_sandbox_root + "/overlays"
+    lock_file = state_sandbox_root + "/lock"
+    # The runtime directory is bind-mounted onto $XDG_RUNTIME_DIR inside the
+    # sandbox and holds the supervisor's socket/pid/log. AF_UNIX sun_path is
+    # capped at 107 bytes: keep BOTH the host-side path and the in-sandbox
+    # path (runtime_root + filename) short; the old deep layout overflowed it.
+    runtime_sandbox_root = runtime_root + "/sb/" + sandbox_id
+    supervisor_sock = runtime_sandbox_root + "/s"
+    supervisor_pid = runtime_sandbox_root + "/pid"
+    supervisor_log = runtime_sandbox_root + "/log"
+    # Same socket file, as seen by the supervisor inside the sandbox.
+    sandbox_sock = runtime_root + "/s"
+    if len(sandbox_sock) > 107 or len(supervisor_sock) > 107:
+        die("XDG_RUNTIME_DIR is too deep for the sandbox socket path "
+            "(AF_UNIX limit); use a shorter XDG_RUNTIME_DIR")
+
+    for path in (state_base + "/simple-sandbox", state_sandbox_root,
+                 runtime_root + "/sb", runtime_sandbox_root):
+        if os.path.islink(path):
+            die("refusing symlink: %s" % path)
+
+    for path in (private_home, runtime_sandbox_root, overlays_root):
+        os.makedirs(path, exist_ok=True)
+    for path in (state_base + "/simple-sandbox", state_sandbox_root,
+                 private_home, runtime_root + "/sb",
+                 runtime_sandbox_root, overlays_root):
+        os.chmod(path, 0o700)
+
+    config_file = os.environ.get("SIMPLE_SANDBOX_CONFIG")
+    if config_file:
+        config_file = canonical(config_file)
+        if not os.path.isfile(config_file):
+            die("configuration file does not exist: %s" % config_file)
+    else:
+        config_file = ((os.environ.get("XDG_CONFIG_HOME") or
+                        home + "/.config") + "/simple-sandbox.json")
+        if not os.path.isfile(config_file):
+            config_file = None
+
+    policies, unset_vars = [], []
+    if config_file:
+        policies, unset_vars = load_config(config_file)
+
+    if any(action == "overlay" for _p, action in policies):
+        try:
+            help_out = subprocess.run([bwrap, "--help"], capture_output=True,
+                                      text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            die("failed to query bubblewrap capabilities")
+        if "--overlay-src" not in help_out:
+            die("installed bubblewrap does not support persistent overlays")
+
+    def resolve_policy_path(template):
+        missing = [name for name in
+                   ((m[0] or m[1]) for m in VAR_RE.findall(template))
+                   if name not in os.environ]
+        if missing:
+            sys.stderr.write("warning: skipping path policy: %s is not "
+                             "set\n" % missing[0])
+            return None
+        path = VAR_RE.sub(
+            lambda m: os.environ[m.group(1) or m.group(2)], template)
+        if path == "~":
+            path = home
+        elif path.startswith("~/"):
+            path = home + "/" + path[2:]
+        if not path.startswith("/"):
+            path = workdir + "/" + path
+        path = os.path.normpath(path)
+        if path == "/":
+            die("refusing to apply a path policy to the filesystem root")
+        if path == home_root:
+            die("refusing to apply a path policy to HOME itself")
+        parent, name = os.path.split(path)
+        parent = canonical(parent) if parent else "/"
+        path = parent.rstrip("/") + "/" + name
+        canonical_path = canonical(path)
+        for protected in (state_sandbox_root, runtime_sandbox_root):
+            for probe in (path, canonical_path):
+                if is_within(protected, probe) or (
+                        is_within(probe, protected) and probe != protected):
+                    die("refusing a path policy that overlaps sandbox "
+                        "state: %s" % path)
+        return path
+
+    # bwrap argv: the 1.0.x mount model, minus --die-with-parent (the sandbox
+    # is a daemon now) and with the supervisor as the main process instead of
+    # the user command.
+    bwrap_args = [
+        bwrap,
+        "--unshare-all",
+        "--share-net",
+        "--ro-bind", "/", "/",
+        "--proc", "/proc",
+        "--dev", "/dev",
+    ]
+    # The private home is bound BEFORE any workdir or policy mount so that
+    # later destinations under home_root resolve inside it, not the real one.
+    bwrap_args += ["--bind", private_home, home_root]
+    if workdir != home_root:
+        bwrap_args += ["--bind", workdir, workdir]
+    bwrap_args += ["--tmpfs", "/tmp",
+                   "--bind", runtime_sandbox_root, runtime_root]
+
+    resolved, order = {}, []
+    for index, (template, action) in enumerate(policies):
+        path = resolve_policy_path(template)
+        if not path:
             continue
-        fi
-
-        action="${policy_actions[i]}"
-
-        if [[ -v "seen_actions[$path]" ]]; then
-            [[ "${seen_actions[$path]}" == "$action" ]] ||
-                die "conflicting path policies for $path: ${seen_actions[$path]} vs $action"
+        if path in resolved:
+            if resolved[path] != action:
+                die("conflicting path policies for %s: %s vs %s"
+                    % (path, resolved[path], action))
             continue
-        fi
+        resolved[path] = action
+        order.append((len(path), index, path))
 
-        seen_actions["$path"]="$action"
-        resolved_paths+=("$path")
-        resolved_actions+=("$action")
-    done
-
-    # Parent destinations are mounted before children. Ties preserve config
-    # order, while deeper destinations naturally override parent mounts.
-    while IFS=$'\t' read -r _ idx; do
-        sorted_indices+=("$idx")
-    done < <(
-        for ((i = 0; i < ${#resolved_paths[@]}; i++)); do
-            printf '%d\t%d\n' "${#resolved_paths[i]}" "$i"
-        done |
-            "${tools[sort]}" -n -k1,1 -k2,2
-    )
-
-    for idx in "${sorted_indices[@]}"; do
-        path="${resolved_paths[idx]}"
-        action="${resolved_actions[idx]}"
-
-        [[ -e "$path" || -L "$path" ]] ||
+    # Parents before children; ties keep configuration order.
+    for _length, _index, path in sorted(order):
+        action = resolved[path]
+        if not os.path.lexists(path):
             continue
+        if action == "hide":
+            if os.path.isdir(path):
+                bwrap_args += ["--tmpfs", path]
+            else:
+                bwrap_args += ["--ro-bind", "/dev/null", path]
+        elif action == "readonly":
+            bwrap_args += ["--ro-bind", path, path]
+        elif action == "expose":
+            bwrap_args += ["--bind", path, path]
+        elif action == "overlay":
+            if not os.path.isdir(path):
+                die("overlay path is not a directory: %s" % path)
+            overlay_id = hashlib.sha256(path.encode("utf-8")).hexdigest()
+            overlay_root = overlays_root + "/" + overlay_id
+            overlay_upper = overlay_root + "/upper"
+            overlay_work = overlay_root + "/work"
+            for p in (overlay_upper, overlay_work):
+                os.makedirs(p, exist_ok=True)
+                os.chmod(p, 0o700)
+            os.chmod(overlay_root, 0o700)
+            bwrap_args += ["--overlay-src", path,
+                           "--overlay", overlay_upper, overlay_work, path]
+        else:  # pragma: no cover - load_config rejects other values
+            die("unknown path policy: %s" % action)
 
-        case "$action" in
-            hide)
-                if [[ -d "$path" ]]; then
-                    bwrap_args+=(--tmpfs "$path")
-                else
-                    bwrap_args+=(--ro-bind /dev/null "$path")
-                fi
-                ;;
-            readonly)
-                bwrap_args+=(--ro-bind "$path" "$path")
-                ;;
-            expose)
-                bwrap_args+=(--bind "$path" "$path")
-                ;;
-            overlay)
-                [[ -d "$path" ]] ||
-                    die "overlay path is not a directory: $path"
+    for name in unset_vars:
+        bwrap_args += ["--unsetenv", name]
 
-                overlay_id="$(
-                    printf '%s' "$path" |
-                        "${tools[sha256sum]}" |
-                        "${tools[cut]}" -d' ' -f1
-                )"
+    bwrap_args += [
+        # HOME must match the canonical private-home mount target so that
+        # programs see one consistent home regardless of symlinks.
+        "--setenv", "HOME", home_root,
+        "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "XDG_RUNTIME_DIR", runtime_root,
+        "--chdir", workdir,
+        "--",
+        interpreter, "-I", "-S", "-c", SS_PAYLOAD,
+        "--ss-supervisor",
+        "--socket", sandbox_sock,
+        "--idle", idle_grace(),
+    ]
 
-                overlay_root="$overlays_root/$overlay_id"
-                overlay_upper="$overlay_root/upper"
-                overlay_work="$overlay_root/work"
+    def ping():
+        return run_payload("--ss-ping", "--socket", supervisor_sock).returncode == 0
 
-                "${tools[mkdir]}" -p \
-                    "$overlay_upper" \
-                    "$overlay_work"
+    def attach():
+        try:
+            os.execv(interpreter,
+                     [interpreter, "-I", "-S", "-c", SS_PAYLOAD,
+                      "--ss-client", "--socket", supervisor_sock, "--"]
+                     + args)
+        except OSError as err:
+            die("cannot start attach client: %s" % err)
 
-                "${tools[chmod]}" 700 \
-                    "$overlay_root" \
-                    "$overlay_upper" \
-                    "$overlay_work"
+    # Fast path: an existing sandbox serves this invocation too.
+    if os.path.exists(supervisor_sock) and ping():
+        attach()
 
-                bwrap_args+=(
-                    --overlay-src "$path"
-                    --overlay "$overlay_upper" "$overlay_work" "$path"
-                )
-                ;;
-            *)
-                die "unknown path policy: $action"
-                ;;
-        esac
-    done
-}
+    # Creation guard: one launcher bootstraps the sandbox at a time. Unlike
+    # 1.0.x the lock is released once the sandbox is up: the supervisor
+    # itself is the lifetime authority now (jobs are its direct children).
+    lock_fd = os.open(lock_file, os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if os.path.exists(supervisor_sock) and ping():
+            attach()  # lost the creation race; join the winner
+        # Socket exists but did not answer, or is missing: remove leftovers.
+        # If the recorded pid is still alive AND really our supervisor,
+        # SIGKILL it first, otherwise its namespace would linger as an
+        # orphan and a second supervisor would mean a split-brain sandbox.
+        try:
+            with open(supervisor_pid) as fh:
+                stale_pid = int(fh.read().split()[0])
+            with open("/proc/%d/cmdline" % stale_pid, "rb") as fh:
+                if b"--ss-supervisor" in fh.read():
+                    os.kill(stale_pid, signal.SIGKILL)
+                    time.sleep(0.2)
+        except (OSError, ValueError, IndexError):
+            pass
+        for stale in (supervisor_sock, supervisor_pid):
+            try:
+                os.unlink(stale)
+            except FileNotFoundError:
+                pass
+        log_fd = os.open(supervisor_log,
+                         os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            proc = subprocess.Popen(bwrap_args, stdin=subprocess.DEVNULL,
+                                    stdout=log_fd, stderr=log_fd,
+                                    start_new_session=True)
+        finally:
+            os.close(log_fd)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if ping():
+                # Record the supervisor pid (launcher-namespace view) as the
+                # documented kill target for an emergency close.
+                with open(supervisor_pid, "w") as fh:
+                    fh.write("%d\n" % find_supervisor_pid(proc.pid))
+                break
+            if proc.poll() is not None:
+                die_supervisor_failed(proc.returncode)
+            time.sleep(0.05)
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            die_supervisor_failed(None)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
-apply_path_policies
+    attach()
 
-for name in "${unset_vars[@]}"; do
-    bwrap_args+=(--unsetenv "$name")
-done
 
-bwrap_args+=(
-    # Environment HOME must match the canonical private home mount path so
-    # programs see one consistent home regardless of symlinks.
-    --setenv HOME "$home_root"
-    --setenv TMPDIR /tmp
-    --setenv XDG_RUNTIME_DIR "$runtime_root"
-    --chdir "$workdir"
-    --
-    "$@"
-)
-
-# One upper/work pair cannot safely back concurrent overlay mounts, and the
-# shared private home dir is likewise serialized per workdir: the flock covers
-# concurrent sandboxes from the same workdir.
-exec 9>"$lock_file"
-"${tools[flock]}" -x 9
-
-exec "${tools[bwrap]}" "${bwrap_args[@]}"
+if __name__ == "__main__":
+    main()
