@@ -193,12 +193,14 @@ def supervisor_main(argv):
         loop's writability set picks it up later."""
         if conn.get("sock") is None:
             return
-        conn["out"] += (json.dumps(obj) + "\n").encode()
-        if len(conn["out"]) > IO_CAP:
+        msg = (json.dumps(obj) + "\n").encode()
+        if len(conn["out"]) + len(msg) > IO_CAP:
             # A client that ignores its control channel must not be able to
-            # grow supervisor memory without bound.
+            # grow supervisor memory without bound, not even by one message
+            # that does not fit in the remaining room.
             close_conn(conn)
             return
+        conn["out"] += msg
         flush_out(conn)
 
     def finish_data_conn(conn):
@@ -249,10 +251,16 @@ def supervisor_main(argv):
         flush_out(conn)
 
     def drain_master(job):
-        """Read everything the pty still buffers before the master is
-        dropped, so a command that writes and exits immediately loses no
-        output (the pty keeps those bytes readable until the buffer empties,
-        even after the slave closes)."""
+        """Read the pty tail before the master is dropped, so a command that
+        writes and exits immediately loses no output (the pty keeps those
+        bytes readable until the buffer empties, even after the slave closes).
+
+        The drain is bounded on purpose: at most IO_CAP bytes are moved per
+        finished job and the client queue may never exceed its cap, so a
+        descendant that keeps the slave open and floods it cannot monopolize
+        the event loop or grow supervisor memory without bound. A tail that
+        does not fit is dropped exactly like output for a client that stopped
+        reading; a normal exit tail is much smaller (one pty buffer)."""
         master = job.get("master")
         data_fd = job.get("data")
         if master is None or data_fd is None:
@@ -260,9 +268,13 @@ def supervisor_main(argv):
         data_conn = conns.get(data_fd)
         if data_conn is None:
             return
-        while True:
+        budget = IO_CAP
+        while budget > 0:
+            room = min(IO_CHUNK, budget, IO_CAP - len(data_conn["out"]))
+            if room <= 0:
+                break
             try:
-                chunk = os.read(master, IO_CHUNK)
+                chunk = os.read(master, room)
             except BlockingIOError:
                 break
             except OSError:
@@ -270,7 +282,10 @@ def supervisor_main(argv):
             if not chunk:
                 break
             data_conn["out"] += chunk
-        flush_out(data_conn)
+            budget -= len(chunk)
+            # Flush as we go: a client that is keeping up frees room for the
+            # whole tail, while a stalled one stops the drain at the cap.
+            flush_out(data_conn)
 
     def flush_master_input(job):
         """Non-blocking flush of queued client stdin into the job's pty."""
@@ -535,9 +550,17 @@ def supervisor_main(argv):
     def on_readable(conn):
         sock = conn.get("sock")
         if conn["kind"] == "data":
-            # Raw client stdin -> pty master, through a bounded buffer.
+            # Raw client stdin -> pty master, through a bounded buffer. The
+            # read is sized to the free room so one chunk cannot overshoot
+            # IO_CAP: backpressure means the producer is paused at the cap.
+            job = conn.get("job")
+            room = IO_CHUNK
+            if job is not None:
+                room = min(IO_CHUNK, IO_CAP - len(job["stdin_buf"]))
+                if room <= 0:
+                    return
             try:
-                chunk = sock.recv(IO_CHUNK)
+                chunk = sock.recv(room)
             except BlockingIOError:
                 return
             except OSError:
@@ -545,7 +568,6 @@ def supervisor_main(argv):
             if chunk == b"":
                 detach_conn(conn)
                 return
-            job = conn.get("job")
             if job is not None and job.get("master") is not None:
                 job["stdin_buf"] += chunk
                 flush_master_input(job)
@@ -566,20 +588,34 @@ def supervisor_main(argv):
             if chunk == b"":
                 detach_conn(conn)
                 return
+            if len(conn["lines"].buf) + len(chunk) > MAX_LINE:
+                # One oversized protocol line: drop it before the line buffer
+                # can grow past its bound instead of after the overshoot.
+                detach_conn(conn)
+                return
             for line in conn["lines"].feed(chunk):
                 if conn["fd"] in conns:
                     handle_line(conn, line)
-            if len(conn["lines"].buf) > MAX_LINE:
-                detach_conn(conn)
             return
-        # Raw pty master traffic -> the client's data channel.
+        # Raw pty master traffic -> the client's data channel. The read size
+        # is the free room in that channel, so a chunk cannot overshoot the
+        # cap; at the cap the fd is not polled at all (see the loop below).
+        job = conn.get("job")
+        data_conn = None
+        if job is not None and job.get("data") is not None:
+            data_conn = conns.get(job["data"])
+        room = IO_CHUNK
+        if data_conn is not None and data_conn.get("sock") is not None:
+            room = IO_CAP - len(data_conn["out"])
+            if room <= 0:
+                return
+            room = min(room, IO_CHUNK)
         try:
-            chunk = os.read(conn["fd"], IO_CHUNK)
+            chunk = os.read(conn["fd"], room)
         except BlockingIOError:
             return
         except OSError:
             chunk = b""
-        job = conn.get("job")
         if not chunk:
             # No slave left open: the job is about to exit; keep ctrl conn to
             # deliver its status via finish_job.
@@ -588,11 +624,9 @@ def supervisor_main(argv):
                 conns.pop(conn["fd"], None)
                 close_raw(conn["fd"])
             return
-        if job is not None and job.get("data") is not None:
-            data_conn = conns.get(job["data"])
-            if data_conn is not None and data_conn.get("sock") is not None:
-                data_conn["out"] += chunk
-                flush_out(data_conn)
+        if data_conn is not None and data_conn.get("sock") is not None:
+            data_conn["out"] += chunk
+            flush_out(data_conn)
 
     def on_signal(signum, frame):
         raise SystemExit(0)
