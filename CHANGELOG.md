@@ -1,3 +1,18 @@
+## [1.1.0](https://github.com/disafronov/simple-sandbox/compare/v1.0.6...v1.1.0) (2026-11-29)
+
+### Features
+
+* run one long-lived sandbox per working directory ([4d92652](https://github.com/disafronov/simple-sandbox/commit/4d926520c284effac0260af0196db13ee8756b08))
+
+### Bug Fixes
+
+* cancel the job when its client gets a terminal signal ([b580ed1](https://github.com/disafronov/simple-sandbox/commit/b580ed1a8d65e25a7c71069b0771afb04312d133))
+* mirror real-terminal signal semantics in both attach modes ([f75fc75](https://github.com/disafronov/simple-sandbox/commit/f75fc75cb552bced16482152fbe7470358bad16b))
+
+### Code Refactoring
+
+* execute sandbox roles from the self-mounted script file ([5297e13](https://github.com/disafronov/simple-sandbox/commit/5297e13c516787806e832650138770dc0fdb2833))
+
 ## [1.0.6](https://github.com/disafronov/simple-sandbox/compare/v1.0.5...v1.0.6) (2026-10-08)
 
 ### Bug Fixes
