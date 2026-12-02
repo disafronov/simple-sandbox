@@ -244,6 +244,67 @@ ss_wait_gone() {
     [ "$status" -ne 0 ]
 }
 
+@test "hide policy fails closed when its variable is unset" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    printf '{"paths": {"${SS_BATS_UNSET}": "hide"}}\n' > "$scratch/config.json"
+    run env -u SS_BATS_UNSET SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        simple-sandbox true
+    [ "$status" -ne 0 ]
+    assert_die "SS_BATS_UNSET"
+}
+
+@test "hide policy treats an empty variable as unset" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    printf '{"paths": {"${SS_BATS_EMPTY}": "hide"}}\n' > "$scratch/config.json"
+    run env SS_BATS_EMPTY= SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        simple-sandbox true
+    [ "$status" -ne 0 ]
+    assert_die "SS_BATS_EMPTY"
+}
+
+@test "optional hide variables are skipped with one aggregated warning" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    printf '{"paths": {"${SS_BATS_UNSET?}": "hide", "${SS_BATS_UNSET2:-}": "hide"}}\n' \
+        > "$scratch/config.json"
+    run env -u SS_BATS_UNSET -u SS_BATS_UNSET2 SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -eq 0 ]
+    [[ "$output$stderr" == *"skipped 2 path policies"* ]]
+}
+
+@test "policy warning is not repeated on attach" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    printf '{"paths": {"${SS_BATS_UNSET?}": "hide"}}\n' > "$scratch/config.json"
+    run env -u SS_BATS_UNSET SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -eq 0 ]
+    [[ "$output$stderr" == *"skipped 1 path policy"* ]]
+    # Attaching to the existing sandbox must not repeat the creation warning.
+    run env -u SS_BATS_UNSET SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -eq 0 ]
+    [[ "$output$stderr" != *"skipped 1 path policy"* ]]
+}
+
+@test "non-hide policy with an unset variable is skipped, not fatal" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    printf '{"paths": {"${SS_BATS_UNSET}": "readonly"}}\n' > "$scratch/config.json"
+    run env -u SS_BATS_UNSET SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -eq 0 ]
+    [[ "$output$stderr" == *"skipped 1 path policy"* ]]
+}
+
 @test "readonly policy blocks writes" {
     integration_setup
     mkdir -p "$scratch/ro"
@@ -390,12 +451,104 @@ ss_wait_gone() {
     integration_setup
     mkdir -p "$scratch/project"
     cd "$scratch/project"
+    # The allowlist drops unknown variables, so this test opts SS_BATS_MARK in
+    # explicitly instead of relying on the launcher environment leaking.
+    printf '{"paths": {}, "keep": ["SS_BATS_MARK"]}\n' > "$scratch/config.json"
     run env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
         SS_BATS_MARK=orig simple-sandbox true
     [ "$status" -eq 0 ]
     run env SIMPLE_SANDBOX_IDLE_GRACE=120 SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
         SS_BATS_MARK=leak simple-sandbox sh -c 'test "${SS_BATS_MARK:-unset}" = orig'
     [ "$status" -eq 0 ]
+}
+
+@test "environment is reduced to an allowlist" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run env SIMPLE_SANDBOX_IDLE_GRACE=120 TERM=xterm LANG=C.UTF-8 LC_TIME=C \
+        GH_TOKEN=leak AWS_SECRET_ACCESS_KEY=leak NPM_TOKEN=leak \
+        GITLAB_TOKEN=leak SS_BATS_DROP=leak \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        simple-sandbox sh -c '
+            test -n "$PATH" || exit 1
+            test -n "$HOME" || exit 2
+            test "$TERM" = xterm || exit 3
+            test "$LANG" = C.UTF-8 || exit 4
+            test "$LC_TIME" = C || exit 5
+            test -z "${GH_TOKEN+x}" || exit 6
+            test -z "${AWS_SECRET_ACCESS_KEY+x}" || exit 7
+            test -z "${NPM_TOKEN+x}" || exit 8
+            test -z "${GITLAB_TOKEN+x}" || exit 9
+            test -z "${SS_BATS_DROP+x}" || exit 10
+        '
+    [ "$status" -eq 0 ]
+}
+
+@test "keep extends the environment allowlist" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    printf '{"paths": {}, "keep": ["SS_BATS_KEEP"]}\n' > "$scratch/config.json"
+    run env SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SS_BATS_KEEP=kept SS_BATS_DROP=leak \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        simple-sandbox sh -c 'test "$SS_BATS_KEEP" = kept && test -z "${SS_BATS_DROP+x}"'
+    [ "$status" -eq 0 ]
+}
+
+@test "unset still strips a variable allowed by keep" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    printf '{"paths": {}, "keep": ["SS_BATS_KEEP"], "unset": ["SS_BATS_KEEP"]}\n' \
+        > "$scratch/config.json"
+    run env SIMPLE_SANDBOX_IDLE_GRACE=120 SS_BATS_KEEP=leak \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" \
+        simple-sandbox sh -c 'test -z "${SS_BATS_KEEP+x}"'
+    [ "$status" -eq 0 ]
+}
+
+@test "host runtime trees are masked but XDG_RUNTIME_DIR works" {
+    integration_setup
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    local host_run_dev
+    host_run_dev="$(stat -Lc %d /run)"
+    run_sandbox sh -c "
+        test \"\$(stat -Lc %d /run)\" != '$host_run_dev' &&
+        test \"\$(stat -Lc %d /var/run)\" != '$host_run_dev' &&
+        test -d \"\$XDG_RUNTIME_DIR\" &&
+        test -w \"\$XDG_RUNTIME_DIR\"
+    "
+    [ "$status" -eq 0 ]
+}
+
+@test "resolver configuration survives the runtime mask" {
+    integration_setup
+    [[ -s /etc/resolv.conf ]] || skip "host provides no /etc/resolv.conf"
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    run_sandbox sh -c 'test -s /etc/resolv.conf'
+    [ "$status" -eq 0 ]
+}
+
+@test "host runtime sockets are hidden by default" {
+    integration_setup
+    local sock found=0
+    for sock in /run/dbus/system_bus_socket /run/docker.sock \
+        /run/podman/podman.sock; do
+        if [[ -e "$sock" ]]; then found=1; fi
+    done
+    (( found )) || skip "no host runtime sockets to check"
+    mkdir -p "$scratch/project"
+    cd "$scratch/project"
+    for sock in /run/dbus/system_bus_socket /run/docker.sock \
+        /run/podman/podman.sock; do
+        [[ -e "$sock" ]] || continue
+        run_sandbox sh -c "test ! -e '$sock'"
+        [ "$status" -eq 0 ]
+    done
 }
 
 @test "pipe stdin reaches the job" {

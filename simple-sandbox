@@ -75,9 +75,19 @@ INTERNAL_ENV = "SIMPLE_SANDBOX_INTERNAL"
 SELF = os.path.realpath(__file__)
 INTERPRETER = os.path.realpath(sys.executable)
 
+# ${VAR} and $VAR expand from the launcher environment. The brace form also
+# accepts an explicit "skip if unset" suffix: ${VAR?} or ${VAR:-}.
 VAR_RE = re.compile(
-    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(\?|:-)?\}|([A-Za-z_][A-Za-z0-9_]*))")
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Environment allowlist for jobs. bwrap starts from an empty environment and
+# only these names, LC_* locales and "keep" entries from the config are
+# re-exported. HOME, TMPDIR and XDG_RUNTIME_DIR are not here on purpose: the
+# canonical values below always overwrite them. Credentials therefore never
+# reach a job by accident.
+KEEP_ENV = ("PATH", "TERM", "LANG")
+KEEP_ENV_PREFIXES = ("LC_",)
 
 
 # --------------------------------------------------------------------------
@@ -1012,6 +1022,31 @@ def is_within(parent, candidate):
     return candidate == parent or candidate.startswith(parent + "/")
 
 
+def first_masked_runtime_path(path):
+    """First hop of `path`'s symlink chain inside /run or /var/run.
+
+    The launcher replaces those trees with empty tmpfs mounts, so a symlink
+    into them (notably /etc/resolv.conf) would dangle. The caller re-exports
+    the returned path read-only. Returns None when the chain never enters the
+    masked trees or the target does not exist.
+    """
+    seen = set()
+    while os.path.islink(path):
+        if path in seen:
+            return None
+        seen.add(path)
+        if is_within("/run", path) or is_within("/var/run", path):
+            break
+        target = os.readlink(path)
+        if not target.startswith("/"):
+            target = os.path.normpath(
+                os.path.join(os.path.dirname(path), target))
+        path = target
+    if not (is_within("/run", path) or is_within("/var/run", path)):
+        return None
+    return path if os.path.exists(path) else None
+
+
 def which(tool, workdir):
     path = shutil.which(tool)
     if path is None:
@@ -1024,14 +1059,14 @@ def which(tool, workdir):
 
 
 def load_config(path):
-    """Strict validation; returns (policies, unset_vars). Mirrors the
-    jsonschema-like jq guard of the 1.0.x bash implementation."""
+    """Strict validation; returns (policies, unset_vars, keep_vars). Mirrors
+    the jsonschema-like jq guard of the 1.0.x bash implementation."""
     try:
         with open(path, "rb") as fh:
             cfg = json.loads(fh.read().decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         die("invalid configuration: %s" % path)
-    if not isinstance(cfg, dict) or set(cfg) - {"paths", "unset"}:
+    if not isinstance(cfg, dict) or set(cfg) - {"paths", "unset", "keep"}:
         die("invalid configuration: %s" % path)
 
     policies = []
@@ -1049,7 +1084,13 @@ def load_config(path):
             or any(not isinstance(v, str) or not NAME_RE.match(v)
                    for v in unset_vars)):
         die("invalid configuration: %s" % path)
-    return policies, unset_vars
+
+    keep_vars = cfg.get("keep", [])
+    if (not isinstance(keep_vars, list)
+            or any(not isinstance(v, str) or not NAME_RE.match(v)
+                   for v in keep_vars)):
+        die("invalid configuration: %s" % path)
+    return policies, unset_vars, keep_vars
 
 
 def idle_grace():
@@ -1217,9 +1258,9 @@ def main():
         if not os.path.isfile(config_file):
             config_file = None
 
-    policies, unset_vars = [], []
+    policies, unset_vars, keep_vars = [], [], []
     if config_file:
-        policies, unset_vars = load_config(config_file)
+        policies, unset_vars, keep_vars = load_config(config_file)
 
     if any(action == "overlay" for _p, action in policies):
         try:
@@ -1230,16 +1271,33 @@ def main():
         if "--overlay-src" not in help_out:
             die("installed bubblewrap does not support persistent overlays")
 
-    def resolve_policy_path(template):
-        missing = [name for name in
-                   ((m[0] or m[1]) for m in VAR_RE.findall(template))
-                   if name not in os.environ]
-        if missing:
-            sys.stderr.write("warning: skipping path policy: %s is not "
-                             "set\n" % missing[0])
+    skipped_policies = []
+
+    def resolve_policy_path(template, action):
+        # ${VAR?} and ${VAR:-} are explicit opt-ins to skip a policy when VAR
+        # is unset. A plain ${VAR} (or $VAR) is required, and for "hide" an
+        # unset variable is fatal: silently dropping a "hide this secret" rule
+        # is the one failure mode this tool must not have.
+        missing_required, missing_optional = [], []
+        for match in VAR_RE.finditer(template):
+            name = match.group(1) or match.group(3)
+            # An empty value is as useless as an unset one: expanding it would
+            # silently turn the policy into a no-op (or, worse, target the
+            # working directory through the relative-path branch below).
+            if name not in os.environ or not os.environ[name]:
+                if match.group(2):
+                    missing_optional.append(name)
+                else:
+                    missing_required.append(name)
+        if missing_required or missing_optional:
+            if action == "hide" and missing_required:
+                die("hide path policy requires %s, which is not set: %s"
+                    % (missing_required[0], template))
+            skipped_policies.append("%s (unset or empty %s)" % (
+                template, (missing_required or missing_optional)[0]))
             return None
         path = VAR_RE.sub(
-            lambda m: os.environ[m.group(1) or m.group(2)], template)
+            lambda m: os.environ[m.group(1) or m.group(3)], template)
         if path == "~":
             path = home
         elif path.startswith("~/"):
@@ -1279,12 +1337,32 @@ def main():
     bwrap_args += ["--bind", private_home, home_root]
     if workdir != home_root:
         bwrap_args += ["--bind", workdir, workdir]
-    bwrap_args += ["--tmpfs", "/tmp", "--bind", runtime_sandbox_root,
-                   runtime_root]
+    # Host runtime state has no meaning inside: PID, IPC and UTS are
+    # unshared and $XDG_RUNTIME_DIR is remapped below. A read-only bind
+    # would still leave live world-writable sockets (system D-Bus, journald)
+    # reachable, so replace the whole tree with an empty tmpfs.
+    bwrap_args += ["--tmpfs", "/tmp", "--tmpfs", "/run"]
+    # /var/run is normally a symlink to /run and is then already covered.
+    # bwrap refuses to mount on a symlink destination, so mask the resolved
+    # directory only when it is not inside /run; this is the safety net for
+    # legacy real-directory layouts. The safety net has to come first: a
+    # later tmpfs would shadow the runtime bind.
+    var_run = os.path.realpath("/var/run")
+    if os.path.isdir(var_run) and not is_within("/run", var_run):
+        bwrap_args += ["--tmpfs", var_run]
+    # Keep name resolution working: /etc/resolv.conf is commonly a symlink
+    # into /run, so re-export its first masked hop read-only. Everything
+    # else under /run (system D-Bus, journald, container runtime sockets,
+    # NixOS /run/current-system, ...) stays hidden unless a path policy
+    # explicitly re-exposes it.
+    resolv = first_masked_runtime_path("/etc/resolv.conf")
+    if resolv:
+        bwrap_args += ["--ro-bind", resolv, resolv]
+    bwrap_args += ["--bind", runtime_sandbox_root, runtime_root]
 
     resolved, order = {}, []
     for index, (template, action) in enumerate(policies):
-        path = resolve_policy_path(template)
+        path = resolve_policy_path(template, action)
         if not path:
             continue
         if path in resolved:
@@ -1299,6 +1377,7 @@ def main():
     for _length, _index, path in sorted(order):
         action = resolved[path]
         if not os.path.lexists(path):
+            skipped_policies.append("%s (missing)" % path)
             continue
         if action == "hide":
             if os.path.isdir(path):
@@ -1330,6 +1409,28 @@ def main():
     # creates the destination parents inside the private home on demand.
     bwrap_args += ["--ro-bind", SELF, SELF]
 
+    # Deferred policy warnings: one aggregated line. Attach invocations skip
+    # it entirely -- the policies were already applied (or skipped) when the
+    # sandbox was created, so repeating the warning on every attach is stale
+    # noise. The creating invocation writes it to stderr and to the sandbox
+    # log, which survives when the launcher's stderr is swallowed.
+    skip_warning = ""
+    if skipped_policies:
+        noun = "policy" if len(skipped_policies) == 1 else "policies"
+        skip_warning = "warning: skipped %d path %s: %s\n" % (
+            len(skipped_policies), noun, ", ".join(skipped_policies))
+
+    # Environment allowlist: bwrap starts from an empty environment and only
+    # the names below (plus "keep" entries and LC_* locales) are re-exported.
+    # Credentials such as GITHUB_TOKEN or AWS_* therefore never reach a job
+    # by accident. "unset" stays as a second layer, and the canonical values
+    # that follow always win.
+    bwrap_args += ["--clearenv"]
+    keep_names = set(KEEP_ENV) | set(keep_vars)
+    for name, value in os.environ.items():
+        if name in keep_names or name.startswith(KEEP_ENV_PREFIXES):
+            bwrap_args += ["--setenv", name, value]
+
     for name in unset_vars:
         bwrap_args += ["--unsetenv", name]
 
@@ -1339,6 +1440,10 @@ def main():
         "--setenv", "HOME", home_root,
         "--setenv", "TMPDIR", "/tmp",
         "--setenv", "XDG_RUNTIME_DIR", runtime_root,
+        # --clearenv dropped the launcher's internal role marker; restore it
+        # so _dispatch accepts the in-sandbox supervisor. _dispatch removes
+        # it again before any job is spawned.
+        "--setenv", INTERNAL_ENV, "1",
         "--chdir", workdir,
         "--",
         INTERPRETER, "-I", "-S", SELF,
@@ -1393,6 +1498,11 @@ def main():
                 pass
         log_fd = os.open(supervisor_log,
                          os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        if skip_warning:
+            # Creation is the only point where the warning is actionable:
+            # emit it once and keep a copy in the sandbox log.
+            os.write(log_fd, skip_warning.encode("utf-8"))
+            sys.stderr.write(skip_warning)
         try:
             proc = subprocess.Popen(bwrap_args, stdin=subprocess.DEVNULL,
                                     stdout=log_fd, stderr=log_fd,
