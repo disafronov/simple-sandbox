@@ -1179,10 +1179,6 @@ def main():
         die("refusing to use the interpreter from the working directory: %s"
             % INTERPRETER)
 
-    bwrap = which("bwrap", workdir)
-    if os.stat(bwrap).st_mode & statmod.S_ISUID:
-        die("refusing setuid bubblewrap: %s" % bwrap)
-
     xrd = os.environ.get("XDG_RUNTIME_DIR")
     if not xrd:
         die("XDG_RUNTIME_DIR is not set")
@@ -1246,6 +1242,34 @@ def main():
                  private_home, runtime_root + "/sb",
                  runtime_sandbox_root, overlays_root):
         os.chmod(path, 0o700)
+
+    def ping():
+        return run_payload(ROLE_PING, "--socket",
+                           supervisor_sock).returncode == 0
+
+    def attach():
+        try:
+            os.execve(INTERPRETER,
+                      [INTERPRETER, "-I", "-S", SELF,
+                       ROLE_CLIENT, "--socket", supervisor_sock, "--"]
+                      + args,
+                      internal_env())
+        except OSError as err:
+            die("cannot start attach client: %s" % err)
+
+    # Fast path: an existing sandbox serves this invocation too. This runs
+    # BEFORE the configuration is read and the path policies are resolved:
+    # the sandbox's environment and mounts were fixed at creation, so an
+    # attach must neither depend on the current config nor fail because a
+    # hide policy's variable is absent in this particular shell.
+    if os.path.exists(supervisor_sock) and ping():
+        attach()
+
+    # Creation only from here on: attach never needs bwrap, the config or
+    # any path policy.
+    bwrap = which("bwrap", workdir)
+    if os.stat(bwrap).st_mode & statmod.S_ISUID:
+        die("refusing setuid bubblewrap: %s" % bwrap)
 
     config_file = os.environ.get("SIMPLE_SANDBOX_CONFIG")
     if config_file:
@@ -1451,24 +1475,6 @@ def main():
         "--socket", sandbox_sock,
         "--idle", idle_grace(),
     ]
-
-    def ping():
-        return run_payload(ROLE_PING, "--socket",
-                           supervisor_sock).returncode == 0
-
-    def attach():
-        try:
-            os.execve(INTERPRETER,
-                      [INTERPRETER, "-I", "-S", SELF,
-                       ROLE_CLIENT, "--socket", supervisor_sock, "--"]
-                      + args,
-                      internal_env())
-        except OSError as err:
-            die("cannot start attach client: %s" % err)
-
-    # Fast path: an existing sandbox serves this invocation too.
-    if os.path.exists(supervisor_sock) and ping():
-        attach()
 
     # Creation guard: one launcher bootstraps the sandbox at a time. Unlike
     # 1.0.x the lock is released once the sandbox is up: the supervisor
