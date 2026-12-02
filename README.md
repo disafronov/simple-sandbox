@@ -26,12 +26,13 @@ Configuration is optional and exists only to extend this baseline with path-spec
 - **Read-only host filesystem** — `/` is mounted read-only by default. Only the working directory and paths explicitly exposed by policy may modify the host filesystem.
 - **Fresh `/proc` and minimal `/dev`** — the sandbox gets its own procfs and a newly created minimal device tree instead of the host mounts.
 - **Private `/tmp`** — a fresh tmpfs, plus `TMPDIR=/tmp` for predictable temporary-file behavior.
+- **Host runtime isolation** — `/run` and `/var/run` are replaced with empty tmpfs mounts, so host system D-Bus, journald and container-runtime sockets are not reachable. The target of `/etc/resolv.conf` is re-exported read-only so name resolution keeps working; other runtime paths are opt-in via path policies.
 - **Writable working directory** — the invocation working directory is bind-mounted read-write from the real project path by design, even when that path lives inside `$HOME` (its destination then resolves inside the private home). Exceptions: when the working directory is `$HOME` itself, no extra bind is added (the private home already provides the writable cwd); a working directory equal to `/` is rejected because root cannot be made writable, and a `$HOME` of `/` is rejected because the real home cannot be hidden.
 - **Per-workdir private writable `$HOME`** — a private bind-mount directory under the sandbox state root hides the real home for the lifetime of the sandbox. Writes inside the sandbox home never reach the real home, sub-path policies under `$HOME` still work, and an explicit policy on `$HOME` itself cannot re-expose the real home.
 - **Interactive attaches** — a client attached from a terminal gets a real pseudo-terminal inside the sandbox (line editing, Ctrl-C to the job, window-size updates). Non-terminal clients keep their pipes/socket fds: `simple-sandbox cat` reads your stdin, and exit codes (including the `128+signal` convention) propagate to the caller. Terminal streams are never silently truncated: partial writes are completed on both sides, and the supervisor buffers each direction up to 1 MiB, pausing the producer instead of blocking its event loop, so a slow or stalled terminal throttles only its own job.
 - **Configurable path policies** — optional `hide`, `readonly`, `expose` and `overlay` rules for individual paths.
 - **Hierarchical path policies** — parent paths are applied before child paths, allowing narrow exceptions inside broader rules without depending on configuration order.
-- **Environment sanitization** — canonical `TMPDIR`, `XDG_RUNTIME_DIR` and `HOME`, plus an optional `unset` list for sensitive environment variables. The environment is a **creation-time snapshot**: jobs started by later attaches run with the environment of the invocation that created the sandbox, keeping behavior deterministic.
+- **Environment allowlist** — jobs start from an empty environment; only `PATH`, `TERM`, `LANG`, `LC_*` locales and names listed in `keep` are re-exported, so credentials such as `GITHUB_TOKEN` or `AWS_*` never reach a job by default. `HOME`, `TMPDIR` and `XDG_RUNTIME_DIR` are always set to canonical sandbox values, and an optional `unset` list subtracts names afterwards. The environment is a **creation-time snapshot**: jobs started by later attaches run with the environment of the invocation that created the sandbox, keeping behavior deterministic.
 - **Crash-tolerant** — if the supervisor dies, every sandboxed process dies with it (the PID namespace collapses); the next invocation detects the stale state and recreates the sandbox. A dead *client* never harms its job's sandbox: `SIGINT`/`SIGTERM`/`SIGHUP` are forwarded to the job like a terminal would (the client keeps waiting and reports the job's real status), while a crashed or `SIGKILL`ed pipe-mode client simply detaches the job.
 - **Trusted launcher** — the launcher is a single Python file with a pinned `#!/usr/bin/python3` shebang, so the interpreter is never resolved through `PATH`; `bwrap` is resolved to a canonical absolute path before use and rejected if it resides in the working directory or carries setuid. The in-sandbox supervisor and the attach client are ordinary functions in the **same file**, selected by a namespaced `--simple-sandbox-*` role marker; the file is bind-mounted read-only at its own path so the roles can execute it, with `python3 -I -S` (isolated interpreter: no site-packages, no environment-driven import paths). The whole codebase is one plain-Python file — no embedded source strings.
 - **Runtime validation** — verifies bind-mount support and, only when the `overlay` path policy is used, overlay support; validates `XDG_RUNTIME_DIR` ownership and permissions; refuses symlinked state paths; creates private runtime state with `0700` permissions; checks `SO_PEERCRED` on every supervisor connection.
@@ -184,6 +185,7 @@ If present, the JSON document may contain:
 
 - `paths`
 - `unset`
+- `keep`
 
 No other top-level keys are accepted.
 
@@ -202,6 +204,10 @@ Example:
   "unset": [
     "AWS_SECRET_ACCESS_KEY",
     "PRIVATE_TOKEN"
+  ],
+  "keep": [
+    "DISPLAY",
+    "HTTPS_PROXY"
   ]
 }
 ```
@@ -228,11 +234,13 @@ The final path component is preserved while symlinked parent directories are can
 
 Policies targeting `/` are rejected.
 
-Missing filesystem paths are skipped.
+`/run` and `/var/run` are masked by default. A policy may re-expose a specific descendant (for example `/run/current-system`), but a policy on either tree root itself is rejected because it overlaps sandbox state.
+
+Missing filesystem paths are skipped with a warning.
 
 Policies cannot target `$HOME` itself: the real home is always hidden. Use a descendant path such as `~/.cache/my-tool` to make that specific host path available.
 
-If a `${VAR}` reference expands an unset environment variable, the corresponding policy is skipped and a warning is written to standard error.
+If a `${VAR}` reference expands an unset environment variable, the policy is skipped with a warning — except `hide`, which aborts startup. Silently dropping a `hide` rule could expose a secret, so an unset variable there is fatal. Use `${VAR?}` or `${VAR:-}` to opt an optional path into skipping instead. An unset or empty variable counts as missing. Skipped policies are reported once at sandbox creation as a single aggregated warning on standard error and copied into the creation log; later attaches do not repeat it.
 
 Duplicate identical policies are merged.
 
@@ -255,13 +263,25 @@ The broader directory remains hidden while the `uv` subdirectory is explicitly e
 
 ### `unset`
 
-Removes selected environment variables from the sandbox environment.
+Removes selected environment variables from the sandbox environment. Applied after `keep`, so a name listed in both is removed.
 
 Each name must match:
 
 ```text
 ^[A-Za-z_][A-Za-z0-9_]*$
 ```
+
+### `keep`
+
+Adds environment variable names to the sandbox allowlist. By default only `PATH`, `TERM`, `LANG` and `LC_*` locales are re-exported; `HOME`, `TMPDIR` and `XDG_RUNTIME_DIR` are always set to canonical sandbox values. `keep` opts specific extra names in (for example `DISPLAY`, `VIRTUAL_ENV` or `HTTPS_PROXY`).
+
+Each name must match:
+
+```text
+^[A-Za-z_][A-Za-z0-9_]*$
+```
+
+Names missing from the launcher environment are ignored.
 
 ### `SIMPLE_SANDBOX_IDLE_GRACE`
 
@@ -272,9 +292,11 @@ Idle time, in whole seconds, that an empty sandbox waits before closing itself (
 ## Limitations
 
 - **The host filesystem is readable by default.** Read-only mounts restrict filesystem writes, not access to readable paths. Use explicit `hide` policies for paths that must not be visible. Beware: `hide` policies covering the Python installation or `bwrap` can make the supervisor unstartable.
-- **Host UNIX sockets may remain accessible.** A read-only mount does not prevent connecting to a visible UNIX-domain socket when permissions allow it. For example, access to a host Docker socket may grant control over the Docker daemon. Hide sensitive socket paths explicitly; the wrapper does not discover or block them automatically.
+- **Host UNIX sockets outside the runtime trees may remain accessible.** `/run` and `/var/run` are replaced with empty tmpfs mounts, so sockets there (system D-Bus, journald, container runtimes) are not reachable. Sockets elsewhere on the host filesystem remain visible through the read-only root bind, and a read-only mount does not prevent connecting to them; hide or mask such paths explicitly.
+- **Runtime paths are opt-in.** The `/run` mask also hides paths some toolchains expect, such as NixOS `/run/current-system` or `/run/udev/data`. Add a `readonly` (or `expose`) path policy for the specific path you need.
 - **Policies are explicit.** Paths remain readable unless hidden by policy.
 - **The host network is shared.** No network namespace isolation is performed.
+- **The environment is allowlisted.** Variables outside the built-in allowlist that are not listed in `keep` are absent from every job, including `SSH_AUTH_SOCK`, `DISPLAY`, `EDITOR`, `VIRTUAL_ENV`, `NIX_*` and `GIT_*`. This is what keeps inherited credentials out; opt specific names back in with `keep` when interactive tooling needs them.
 - **No syscall filtering.** No seccomp or similar syscall restrictions are applied.
 - **`bwrap` is located through `PATH`.** The launcher resolves `bwrap` via `PATH`, then canonicalizes and checks it (workdir-residency, setuid). It cannot distinguish an intended system `bwrap` from any other PATH-resident build outside the working directory; the pinned interpreter is trusted, `bwrap` itself is part of the trust anchor. Do not treat launcher path checks as a complete defense against an untrusted `PATH`.
 - **Pipe-mode attaches hand the job the client's terminal fds.** The supervisor and the daemon itself run in their own session (`setsid`), and pty-mode jobs get a fresh sandbox pty as controlling terminal; but a pipe-mode job inherits the client's stdin/stdout/stderr descriptors verbatim. Depending on kernel settings, terminal-related ioctls such as `TIOCSTI` (where permitted) may remain reachable through them.
