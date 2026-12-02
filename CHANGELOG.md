@@ -1,3 +1,21 @@
+## [2.0.0](https://github.com/disafronov/simple-sandbox/compare/v1.1.2...v2.0.0) (2026-12-02)
+
+### ⚠ BREAKING CHANGES
+
+* jobs no longer inherit the launcher environment and no
+longer see host /run or /var/run. Add variables to "keep" and re-expose
+specific runtime paths with path policies.
+
+Signed-off-by: Dmitrii Safronov <dhameoelin@gmail.com>
+
+### Features
+
+* allowlist job environment and mask host runtime ([1de60b9](https://github.com/disafronov/simple-sandbox/commit/1de60b930c0ca2569014d0fb96b9bf4d32bff20d))
+
+### Bug Fixes
+
+* attach before resolving config and path policies ([bb6a6f0](https://github.com/disafronov/simple-sandbox/commit/bb6a6f0c64d480d1e3dd44e51c1ee3764370e65b))
+
 ## [1.1.2](https://github.com/disafronov/simple-sandbox/compare/v1.1.1...v1.1.2) (2026-11-29)
 
 ### Bug Fixes
