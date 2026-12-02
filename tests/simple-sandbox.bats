@@ -294,6 +294,35 @@ ss_wait_gone() {
     [[ "$output$stderr" != *"skipped 1 path policy"* ]]
 }
 
+@test "attach does not re-resolve path policies" {
+    integration_setup
+    mkdir -p "$scratch/project" "$scratch/secret"
+    cd "$scratch/project"
+    printf '{"paths": {"${SS_BATS_HIDE}": "hide"}}\n' > "$scratch/config.json"
+    run env SIMPLE_SANDBOX_IDLE_GRACE=120 SS_BATS_HIDE="$scratch/secret" \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -eq 0 ]
+    # The variable is absent in the attaching shell, but the policy was
+    # already applied at creation; attach must not parse it and die.
+    run env -u SS_BATS_HIDE SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -eq 0 ]
+}
+
+@test "attach does not require bwrap" {
+    integration_setup
+    mkdir -p "$scratch/project" "$scratch/empty-path"
+    cd "$scratch/project"
+    run env SIMPLE_SANDBOX_IDLE_GRACE=120 \
+        SIMPLE_SANDBOX_CONFIG="$scratch/config.json" simple-sandbox true
+    [ "$status" -eq 0 ]
+    # The live sandbox is already up; attach must work even when bwrap cannot
+    # be resolved from PATH any more.
+    run env PATH="$scratch/empty-path" \
+        "$REPO_ROOT/simple-sandbox" true
+    [ "$status" -eq 0 ]
+}
+
 @test "non-hide policy with an unset variable is skipped, not fatal" {
     integration_setup
     mkdir -p "$scratch/project"
